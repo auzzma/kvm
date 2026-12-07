@@ -35,7 +35,7 @@ import {
  useVpnStore } from "@/hooks/stores";
 import { getDeviceStatusGeneration, handleDeviceStatusEvent, useDeviceStatusSync } from "@/hooks/useDeviceStatusSync";
 import { useRemoteTunnels } from "@/hooks/useRemoteTunnels";
-import { registerVideoReconnect } from "@/hooks/videoSession";
+import { reconnectHttpVideoStream, registerVideoReconnect } from "@/hooks/videoSession";
 import { JsonRpcRequest, useJsonRpc, resetHttpSessionId } from "@/hooks/useJsonRpc";
 import { doRpcHidHandshake } from "@/hooks/useHidRpc";
 import api from "@/api";
@@ -453,7 +453,8 @@ export default function MobileHome() {
 
   const setupPeerConnection = useCallback(async () => {
     if (useSettingsStore.getState().forceHttp) {
-      console.log("[setupPeerConnection] Skipping due to HTTP fallback/force mode");
+      setConnectionFailed(false);
+      await reconnectHttpVideoStream();
       return;
     }
 
@@ -1039,6 +1040,7 @@ export default function MobileHome() {
     return null;
   }, [
     connectionFailed,
+    forceHttp,
     loadingMessage,
     location.pathname,
     peerConnection,

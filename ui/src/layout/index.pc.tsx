@@ -32,7 +32,7 @@ import {
  useVpnStore } from "@/hooks/stores";
 import { getDeviceStatusGeneration, handleDeviceStatusEvent, useDeviceStatusSync } from "@/hooks/useDeviceStatusSync";
 import { useRemoteTunnels } from "@/hooks/useRemoteTunnels";
-import { registerVideoReconnect } from "@/hooks/videoSession";
+import { reconnectHttpVideoStream, registerVideoReconnect } from "@/hooks/videoSession";
 import { JsonRpcRequest, useJsonRpc, resetHttpSessionId } from "@/hooks/useJsonRpc";
 import { doRpcHidHandshake } from "@/hooks/useHidRpc";
 import { DEVICE_API } from "@/ui.config";
@@ -115,6 +115,7 @@ export default function PCHome() {
   const iceConfig = "iceConfig" in loaderResp ? loaderResp.iceConfig : null;
 
   const sidebarView = useUiStore(state => state.sidebarView);
+  const topBarView = useUiStore(state => state.topBarView);
 
   const setIsTurnServerInUse = useRTCStore(state => state.setTurnServerInUse);
   const peerConnection = useRTCStore(state => state.peerConnection);
@@ -464,7 +465,8 @@ export default function PCHome() {
 
   const setupPeerConnection = useCallback(async () => {
     if (useSettingsStore.getState().forceHttp) {
-      console.log("[setupPeerConnection] Skipping due to HTTP fallback/force mode");
+      setConnectionFailed(false);
+      await reconnectHttpVideoStream();
       return;
     }
 
@@ -1025,8 +1027,10 @@ export default function PCHome() {
     const isDisconnected = peerConnectionState === "disconnected" && !forceHttp;
 
     const isOtherSession = location.pathname.includes("other-session");
+    const hasActiveTopBar = topBarView !== null;
 
     if (isOtherSession) return null;
+    if (hasActiveTopBar) return null;
     if (peerConnectionState === "connected") return null;
     if (isDisconnected) {
       return <PeerConnectionDisconnectedOverlay show={true} />;
@@ -1045,11 +1049,13 @@ export default function PCHome() {
     return null;
   }, [
     connectionFailed,
+    forceHttp,
     loadingMessage,
     location.pathname,
     peerConnection,
     peerConnectionState,
     setupPeerConnection,
+    topBarView,
   ]);
 
   const { isDark } = useTheme();

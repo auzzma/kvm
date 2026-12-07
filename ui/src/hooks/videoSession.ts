@@ -6,9 +6,14 @@
 type ReconnectFn = () => Promise<void>;
 
 let reconnectImpl: ReconnectFn | null = null;
+let httpReconnectImpl: ReconnectFn | null = null;
 
 export function registerVideoReconnect(fn: ReconnectFn | null) {
   reconnectImpl = fn;
+}
+
+export function registerHttpVideoReconnect(fn: ReconnectFn | null) {
+  httpReconnectImpl = fn;
 }
 
 // Returns false when no screen has registered a reconnect handler yet, which
@@ -16,5 +21,11 @@ export function registerVideoReconnect(fn: ReconnectFn | null) {
 export async function reconnectVideoSession(): Promise<boolean> {
   if (!reconnectImpl) return false;
   await reconnectImpl();
+  return true;
+}
+
+export async function reconnectHttpVideoStream(): Promise<boolean> {
+  if (!httpReconnectImpl) return false;
+  await httpReconnectImpl();
   return true;
 }

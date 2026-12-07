@@ -3,6 +3,7 @@ import { useResizeObserver } from "usehooks-ts";
 import JMuxer from "jmuxer";
 
 import { useRTCStore, useVideoStore, useSettingsStore } from "@/hooks/stores";
+import { registerHttpVideoReconnect } from "@/hooks/videoSession";
 
 export const useVideoStream = (
   videoElm: React.RefObject<HTMLVideoElement>,
@@ -13,8 +14,14 @@ export const useVideoStream = (
   const peerConnectionState = useRTCStore(state => state.peerConnectionState);
   const setPeerConnectionState = useRTCStore(state => state.setPeerConnectionState);
   const forceHttp = useSettingsStore(state => state.forceHttp);
+  const hdmiState = useVideoStore(state => state.hdmiState);
   const { setClientSize: setVideoClientSize, setSize: setVideoSize } = useVideoStore();
   const jmuxerRef = useRef<any>(null);
+  const httpStreamControlRef = useRef<{
+    restart: () => void;
+    needsRecovery: () => boolean;
+  } | null>(null);
+  const prevHdmiStateRef = useRef(hdmiState);
 
   const updateVideoSizeStore = useCallback((videoElm: HTMLVideoElement) => {
     setVideoClientSize(videoElm.clientWidth, videoElm.clientHeight);
@@ -98,181 +105,229 @@ export const useVideoStream = (
   }, [mediaStream, addStreamToVideoElm, addStreamToAudioElm, forceHttp, videoElm, audioElm]);
 
   useEffect(() => {
-    if (forceHttp && videoElm.current) {
-      console.log('[forceHttp] Setting up HTTP video stream');
+    if (!forceHttp || !videoElm.current) return;
 
+    let disposed = false;
+    let activeController: AbortController | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let watchdogInterval: ReturnType<typeof setInterval> | null = null;
+    let generation = 0;
+    let consecutiveFailures = 0;
+    let streamActive = false;
+    let hasReceivedData = false;
+    let lastDataAt = Date.now();
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const clearWatchdog = () => {
+      if (watchdogInterval !== null) {
+        clearInterval(watchdogInterval);
+        watchdogInterval = null;
+      }
+    };
+
+    const destroyMuxer = () => {
       if (jmuxerRef.current) {
-        console.log('[forceHttp] Destroying previous JMuxer instance');
         jmuxerRef.current.destroy();
         jmuxerRef.current = null;
       }
+    };
+
+    const startStream = (resetFailures: boolean) => {
+      if (disposed || !videoElm.current) return;
+
+      const myGen = ++generation;
+      clearRetryTimer();
+      clearWatchdog();
+      activeController?.abort();
+      destroyMuxer();
+
+      if (resetFailures) {
+        consecutiveFailures = 0;
+      }
+
+      streamActive = false;
+      hasReceivedData = false;
+      lastDataAt = Date.now();
 
       if (videoElm.current.srcObject) {
-        console.log('[forceHttp] Clearing video srcObject');
         videoElm.current.srcObject = null;
       }
       if (audioElm.current?.srcObject) {
-        console.log('[forceHttp] Clearing audio srcObject');
         audioElm.current.srcObject = null;
       }
 
-      console.log('[forceHttp] Creating new JMuxer instance');
       jmuxerRef.current = new JMuxer({
         node: videoElm.current,
-        mode: 'video',
+        mode: "video",
         flushingTime: 0,
         fps: 60,
-        debug: false
+        debug: false,
       });
-      console.log('[forceHttp] JMuxer instance created:', jmuxerRef.current);
 
       markAsPlaying();
       setPeerConnectionState("connecting");
 
       const controller = new AbortController();
-      const signal = controller.signal;
-      const hasReceivedDataRef = { current: false };
-      const lastDataAtRef = { current: Date.now() };
-      const watchdogInterval = setInterval(() => {
-        if (!hasReceivedDataRef.current) return;
-        const msSinceLastData = Date.now() - lastDataAtRef.current;
+      activeController = controller;
+      let abortedByWatchdog = false;
+      let abortedByFetchTimeout = false;
+
+      watchdogInterval = setInterval(() => {
+        if (disposed || myGen !== generation) return;
+        if (!hasReceivedData) return;
+
+        // While HDMI has no active video signal the encoder produces no frames;
+        // pause the stall watchdog instead of misreporting a connection error.
+        if (useVideoStore.getState().hdmiState !== "ready") {
+          lastDataAt = Date.now();
+          return;
+        }
+
+        const msSinceLastData = Date.now() - lastDataAt;
         if (msSinceLastData <= 10000) return;
-        console.error('[forceHttp] Stream watchdog triggered (no data for 10 seconds)');
-        setPeerConnectionState("failed");
+
+        console.warn("[forceHttp] Stream watchdog triggered while HDMI ready (no data for 10s), reconnecting");
+        abortedByWatchdog = true;
         controller.abort();
       }, 1000);
 
-      const fetchStream = async () => {
-        try {
-          console.log('[forceHttp] Starting fetch to /video/stream');
-          
-          console.log('[forceHttp] Creating fetch promise with timeout');
-          const fetchPromise = fetch('/video/stream', { signal }).catch(err => {
-            console.error('[forceHttp] Fetch promise rejected:', err);
-            throw err;
-          });
-          
-          const timeoutPromise = new Promise<never>((_, reject) => {
-            setTimeout(() => {
-              reject(new Error('Fetch timeout after 5 seconds'));
-            }, 5000);
-          });
-          
-          console.log('[forceHttp] Racing fetch and timeout promises');
-          let response: Response;
-          try {
-            response = await Promise.race([fetchPromise, timeoutPromise]) as Response;
-            console.log('[forceHttp] Promise race completed, got response');
-          } catch (err: any) {
-            console.error('[forceHttp] Promise race failed:', {
-              name: err?.name,
-              message: err?.message,
-              stack: err?.stack
-            });
-            throw err;
+      const scheduleReconnect = (delayMs: number) => {
+        if (disposed || myGen !== generation) return;
+        clearRetryTimer();
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (!disposed && myGen === generation) {
+            startStream(false);
           }
-          
-          console.log('[forceHttp] Response received:', response.status, response.statusText, {
-            ok: response.ok,
-            headers: Object.fromEntries(response.headers.entries()),
-            bodyUsed: response.bodyUsed,
-            body: response.body ? 'present' : 'null'
-          });
-          
+        }, delayMs);
+      };
+
+      const fetchStream = async () => {
+        let eofClean = false;
+        const fetchTimeout = setTimeout(() => {
+          abortedByFetchTimeout = true;
+          controller.abort();
+        }, 5000);
+
+        try {
+          const response = await fetch("/video/stream", { signal: controller.signal });
+          clearTimeout(fetchTimeout);
+
+          if (disposed || myGen !== generation) return;
+
           if (!response.ok) {
-            console.error('[forceHttp] Response not OK:', response.status, response.statusText);
-            const text = await response.text();
-            console.error('[forceHttp] Response body:', text);
-            setPeerConnectionState("failed");
-            return;
+            throw new Error(`HTTP ${response.status} ${response.statusText}`);
           }
 
           const reader = response.body?.getReader();
           if (!reader) {
-            console.error('[forceHttp] No reader available from response body');
-            setPeerConnectionState("failed");
-            return;
+            throw new Error("No reader available from /video/stream response");
           }
 
-          console.log('[forceHttp] Reader obtained, starting to read frames');
-
-          let frameCount = 0;
-          const startTime = Date.now();
-          let lastFrameTime = Date.now();
-          let lastDataTime = Date.now();
+          streamActive = true;
+          consecutiveFailures = 0;
+          lastDataAt = Date.now();
+          setPeerConnectionState("connected");
 
           while (true) {
-            try {
-              const now = Date.now();
-              if (frameCount > 0 && now - lastDataTime > 10000) {
-                console.error('[forceHttp] No data received for 10 seconds. Last frame was', frameCount, 'time since last data:', now - lastDataTime, 'ms');
-                lastDataTime = now;
-              }
+            const { done, value } = await reader.read();
+            if (disposed || myGen !== generation) return;
 
-              const { done, value } = await reader.read();
-
-              if (done) {
-                console.log('[forceHttp] Stream ended, total frames:', frameCount, 'duration:', Date.now() - startTime, 'ms');
-                setPeerConnectionState("failed");
-                break;
-              }
-
-              if (value) {
-                lastDataTime = Date.now();
-                lastDataAtRef.current = lastDataTime;
-                const timeSinceLastFrame = lastDataTime - lastFrameTime;
-                lastFrameTime = lastDataTime;
-
-                frameCount++;
-                if (frameCount === 1) {
-                  hasReceivedDataRef.current = true;
-                  console.log('[forceHttp] First frame received, size:', value.length, 'time since start:', lastDataTime - startTime, 'ms');
-                  setPeerConnectionState("connected");
-                }
-                //if (frameCount % 60 === 0) {
-                //  console.log('[forceHttp] Received frames:', frameCount, 'latest size:', value.length, 'elapsed:', lastDataTime - startTime, 'ms', 'time since last frame:', timeSinceLastFrame, 'ms');
-                //}
-                if (jmuxerRef.current) {
-                  jmuxerRef.current.feed({
-                    video: value
-                  });
-                } else {
-                  console.warn('[forceHttp] JMuxer not available when trying to feed frame', frameCount);
-                }
-              }
-            } catch (readError: any) {
-              console.error('[forceHttp] Error reading from stream:', readError);
-              setPeerConnectionState("failed");
+            if (done) {
+              eofClean = true;
               break;
+            }
+
+            if (value && value.length > 0) {
+              lastDataAt = Date.now();
+              hasReceivedData = true;
+              jmuxerRef.current?.feed({ video: value });
             }
           }
         } catch (error: any) {
-          if (error.name !== 'AbortError') {
-            console.error('[forceHttp] Error fetching video stream:', {
-              name: error.name,
-              message: error.message,
-              stack: error.stack,
-              cause: error.cause
-            });
-            setPeerConnectionState("failed");
-          } else {
-            console.log('[forceHttp] Fetch aborted (normal cleanup)');
+          clearTimeout(fetchTimeout);
+          if (disposed || myGen !== generation) return;
+          if (error?.name !== "AbortError" || abortedByWatchdog || abortedByFetchTimeout) {
+            console.warn("[forceHttp] Stream interrupted, will reconnect:", error);
           }
+        } finally {
+          clearTimeout(fetchTimeout);
         }
+
+        if (disposed || myGen !== generation) return;
+
+        clearWatchdog();
+        streamActive = false;
+
+        // A clean EOF while HDMI has no signal (e.g. reverse-proxy idle timeout)
+        // is expected; reconnect silently without raising ConnectionFailedOverlay.
+        if (eofClean && useVideoStore.getState().hdmiState !== "ready") {
+          scheduleReconnect(1000);
+          return;
+        }
+
+        if (abortedByWatchdog) {
+          consecutiveFailures++;
+          if (consecutiveFailures >= 3) {
+            setPeerConnectionState("failed");
+          }
+          scheduleReconnect(500);
+          return;
+        }
+
+        consecutiveFailures++;
+        if (consecutiveFailures >= 3) {
+          setPeerConnectionState("failed");
+        }
+        scheduleReconnect(Math.min(1000 * consecutiveFailures, 5000));
       };
 
-      fetchStream();
+      void fetchStream();
+    };
 
-      return () => {
-        clearInterval(watchdogInterval);
-        controller.abort();
-        if (jmuxerRef.current) {
-          jmuxerRef.current.destroy();
-          jmuxerRef.current = null;
-        }
-      };
-    }
+    httpStreamControlRef.current = {
+      restart: () => startStream(true),
+      needsRecovery: () => hasReceivedData || !streamActive,
+    };
+    registerHttpVideoReconnect(async () => {
+      startStream(true);
+    });
+
+    startStream(true);
+
+    return () => {
+      disposed = true;
+      generation++;
+      clearRetryTimer();
+      clearWatchdog();
+      activeController?.abort();
+      destroyMuxer();
+      httpStreamControlRef.current = null;
+      registerHttpVideoReconnect(null);
+    };
   }, [forceHttp, videoElm, audioElm, markAsPlaying, setPeerConnectionState]);
+
+  // When HDMI signal comes back in forceHttp mode, rebuild JMuxer and
+  // reconnect /video/stream if the previous muxer already played frames (or the
+  // stream was retrying/stopped), so restored video or resolution changes render
+  // immediately without stalling.
+  useEffect(() => {
+    const prev = prevHdmiStateRef.current;
+    prevHdmiStateRef.current = hdmiState;
+    if (!forceHttp) return;
+    if (prev !== "ready" && hdmiState === "ready") {
+      const ctrl = httpStreamControlRef.current;
+      if (ctrl?.needsRecovery()) {
+        ctrl.restart();
+      }
+    }
+  }, [forceHttp, hdmiState]);
 
   return {
     isPlaying,

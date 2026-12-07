@@ -87,7 +87,7 @@ export default function TopBarPC({
                 anchor="bottom start"
                 transition
                 className={cx(
-                  "z-10 flex origin-top flex-col overflow-visible!",
+                  "z-40 flex origin-top flex-col overflow-visible!",
                   "flex origin-top flex-col transition duration-300 ease-out data-closed:-translate-y-8 data-closed:opacity-0", // translate value adjusted
                   "w-[800px]",
                 )}
