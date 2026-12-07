@@ -31,6 +31,11 @@ export function isUsbConfigured(usbState: string | undefined | null): boolean {
   return normalize(usbState) === "configured";
 }
 
+// isUsbSuspended reports whether the host has parked the USB bus in suspend.
+export function isUsbSuspended(usbState: string | undefined | null): boolean {
+  return normalize(usbState) === "suspended";
+}
+
 // usbStateLabel turns a kernel state into a human readable badge. Unknown strings
 // are shown verbatim instead of falling back to "Not Attached": that fallback used
 // to label the normal powered/reconnecting stages as a broken link.

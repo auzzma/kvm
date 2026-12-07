@@ -787,11 +787,19 @@ func (u *UsbGadget) KeypressReport(key byte, press bool) error {
 	return err
 }
 
-// WakeReport pushes a single empty report to the HID node so a resuming host sees
-// a transfer. It is independent of the host-state checks that guard ordinary
-// input, because it runs exactly while the host is asleep or resuming, where those
-// checks report stale values. The report carries no keys, so it cannot leave one
-// stuck: the host is only ever told "no key pressed".
+const (
+	// Left Shift modifier bit in the 8-byte boot keyboard report.
+	wakeShiftModifier byte = 0x02
+	wakeShiftHold          = 30 * time.Millisecond
+)
+
+// WakeReport probes the HID endpoint with an empty report and, once the host is
+// actively polling it, taps Left Shift (press -> 30 ms -> release).
+//
+// An empty all-zeros report alone has no state transition, so macOS IOHIDSystem
+// ignores it during Display Sleep / Dark Wake. Probing first guarantees we only
+// send the Shift tap when the endpoint is already accepting transfers, and the
+// release is retried so the modifier cannot stay latched.
 func (u *UsbGadget) WakeReport() error {
 	u.configLock.Lock()
 	defer u.configLock.Unlock()
@@ -804,7 +812,8 @@ func (u *UsbGadget) WakeReport() error {
 		return ErrHIDDeviceNotConfigured
 	}
 
-	err := u.writeKeyboardReportLocked(make([]byte, 8), true)
+	clearReport := make([]byte, 8)
+	err := u.writeKeyboardReportLocked(clearReport, true)
 	if err != nil {
 		if errors.Is(err, os.ErrDeadlineExceeded) || IsHIDTemporarilyUnavailableError(err) {
 			// The host is not reading the endpoint yet. The report went out with no
@@ -815,8 +824,35 @@ func (u *UsbGadget) WakeReport() error {
 		return fmt.Errorf("write wake report: %w", err)
 	}
 
+	// Host accepted the empty probe; deliver a harmless Left Shift tap so OSes
+	// like macOS register real HID user activity and power the display back on.
+	shiftReport := []byte{wakeShiftModifier, 0, 0, 0, 0, 0, 0, 0}
+	if tapErr := u.writeKeyboardReportLocked(shiftReport, true); tapErr != nil {
+		u.UpdateKeysDown(0, nil)
+		if errors.Is(tapErr, os.ErrDeadlineExceeded) || IsHIDTemporarilyUnavailableError(tapErr) {
+			return nil
+		}
+		return fmt.Errorf("write wake shift report: %w", tapErr)
+	}
+
+	time.Sleep(wakeShiftHold)
+
+	var releaseErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		releaseErr = u.writeKeyboardReportLocked(clearReport, true)
+		if releaseErr == nil {
+			break
+		}
+	}
+
 	// The local state must not keep claiming keys the host was just told are up.
 	u.UpdateKeysDown(0, nil)
+	if releaseErr != nil && !errors.Is(releaseErr, os.ErrDeadlineExceeded) && !IsHIDTemporarilyUnavailableError(releaseErr) {
+		return fmt.Errorf("write wake release report: %w", releaseErr)
+	}
 	return nil
 }
 

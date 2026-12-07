@@ -213,7 +213,7 @@ func initUsbGadget() {
 	go func() {
 		for {
 			checkUSBState()
-			time.Sleep(2500 * time.Millisecond)
+			time.Sleep(1000 * time.Millisecond)
 		}
 	}()
 
@@ -624,17 +624,30 @@ func triggerUSBStateUpdate() {
 // the gadget rebind that has to run to bring the node back.
 const ledRestoreBackoff = 30 * time.Second
 
-var ledRestoreLastAttempt time.Time
+var (
+	ledRestoreLock        sync.Mutex
+	ledRestoreLastAttempt time.Time
+)
 
 func checkUSBState() {
-	newState := gadget.GetUsbState(config.UsbEnhancedDetection)
+	currentGadget := gadget
+	if currentGadget == nil {
+		return
+	}
+
+	newState := currentGadget.GetUsbState(config.UsbEnhancedDetection)
 
 	// Configuration updates recreate hidg nodes after the initial LED reader
 	// starts. Restore it without waiting for the next keyboard input.
-	if newState == usbgadget.USBStateConfigured && gadget.HasKeyboard() {
-		if time.Since(ledRestoreLastAttempt) >= ledRestoreBackoff {
+	if newState == usbgadget.USBStateConfigured && currentGadget.HasKeyboard() {
+		ledRestoreLock.Lock()
+		shouldRestore := time.Since(ledRestoreLastAttempt) >= ledRestoreBackoff
+		if shouldRestore {
 			ledRestoreLastAttempt = time.Now()
-			if err := gadget.OpenKeyboardHidFile(); err != nil && !usbgadget.IsHIDBenignError(err) {
+		}
+		ledRestoreLock.Unlock()
+		if shouldRestore {
+			if err := currentGadget.OpenKeyboardHidFile(); err != nil && !usbgadget.IsHIDBenignError(err) {
 				usbLogger.Warn().Err(err).Msg("failed to restore keyboard LED listener")
 			}
 		}
@@ -681,6 +694,9 @@ func rpcSendUsbWakeupSignal() error {
 	if currentGadget == nil {
 		return fmt.Errorf("USB gadget is not initialized")
 	}
+	// Refresh cached USB state right after the wake attempt finishes so clients
+	// leave "suspended" immediately instead of waiting for the next poll tick.
+	defer checkUSBState()
 
 	// The cached state only refreshes on the checkUSBState() poll, so it can still
 	// say "not attached" for a host that has just come back, and dwc3 keeps the UDC
@@ -731,16 +747,16 @@ func rpcSendUsbWakeupSignal() error {
 		return nil
 	}
 
-	// An empty report, not a keypress: a key that is still down when the host
-	// resumes is a stuck key on the freshly woken machine, and the key-up after it
-	// cannot be delivered while the endpoint is still parked.
+	// Probe with an empty report first, then deliver a harmless Left Shift tap
+	// (30 ms press + release) so OSes like macOS that ignore all-zeros reports
+	// during Display Sleep / Dark Wake still register user activity and wake up.
 	reportErr := currentGadget.WakeReport()
 	if reportErr != nil && !errors.Is(reportErr, usbgadget.ErrHIDDeviceNotConfigured) {
 		return fmt.Errorf("send USB wake report: %w", reportErr)
 	}
 	resetAutoReinitBrake()
 
-	usbLogger.Info().Err(wakeErr).Msg("sent USB remote wakeup and empty HID report")
+	usbLogger.Info().Err(wakeErr).Msg("sent USB remote wakeup and Shift tap HID report")
 	return nil
 }
 
