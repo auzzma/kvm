@@ -154,14 +154,14 @@ export const useKeyboardEvents = (
     }
     const newModifiers = handleModifierKeys(e, [...prev.activeModifiers, modifiers[code]]);
 
-    if (e.metaKey) {
+    const sent = sendKeyboardEvent([...new Set(newKeys)], [...new Set(newModifiers)]);
+
+    if (sent && e.metaKey) {
       setTimeout(() => {
         const prev = useHidStore.getState();
         sendKeyboardEvent([], newModifiers || prev.activeModifiers, true);
       }, 10);
     }
-
-    sendKeyboardEvent([...new Set(newKeys)], [...new Set(newModifiers)]);
   }, [handleModifierKeys, sendKeyboardEvent, isKeyboardLedManagedByHost, setIsNumLockActive, setIsCapsLockActive, setIsScrollLockActive, pasteShortcutEnabled, pasteShortcut, pasteCaptureRef, isReinitializingGadget, isOcrMode, appleImeKeys, isolateBrowserShortcuts]);
 
   const keyUpHandler = useCallback((e: KeyboardEvent) => {

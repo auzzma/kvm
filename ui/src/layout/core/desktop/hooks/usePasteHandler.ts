@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef } from "react";
 
 import { useJsonRpc } from "@/hooks/useJsonRpc";
 import { useSettingsStore, useHidStore, useUiStore } from "@/hooks/stores";
+import { isUsbConfigured } from "@/hooks/usbState";
+import { useWakeUsbOnInput } from "@/hooks/useUsbWakeup";
 import { keys, modifiers } from "@/keyboardMappings";
 import { chars, resolveKeyboardLayoutKey } from "@/keyboardLayouts";
 import notifications from "@/notifications";
@@ -9,6 +11,7 @@ import { eventMatchesShortcut } from "@/utils/shortcuts";
 
 export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaElement>) => {
   const [send] = useJsonRpc();
+  const wakeUsbOnInput = useWakeUsbOnInput();
   const pasteShortcutEnabled = useSettingsStore(state => state.pasteShortcutEnabled);
   const pasteShortcut = useSettingsStore(state => state.pasteShortcut);
   const keyboardLayout = useSettingsStore(state => state.keyboardLayout);
@@ -112,6 +115,26 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
 
     if (isReinitializingGadget) {
       log("blocked: isReinitializingGadget");
+      restoreFocusTrapNow();
+      return;
+    }
+
+    const { usbEmulationEnabled, usbKeyboardEnabled, usbState } = useHidStore.getState();
+    if (!usbEmulationEnabled || !usbKeyboardEnabled) {
+      log("blocked: keyboard disabled");
+      restoreFocusTrapNow();
+      return;
+    }
+
+    if (wakeUsbOnInput("keyboard")) {
+      log("waking USB before paste");
+      restoreFocusTrapNow();
+      return;
+    }
+
+    if (!isUsbConfigured(usbState)) {
+      log("blocked: usb not configured", usbState);
+      restoreFocusTrapNow();
       return;
     }
 
@@ -125,7 +148,7 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
     } finally {
       restoreFocusTrapNow();
     }
-  }, [getInvalidCharacters, isReinitializingGadget, keyboardLayout, log, normalizedKeyboardLayout, restoreFocusTrapNow, safeKeyboardLayout, sendTextViaHID]);
+  }, [getInvalidCharacters, isReinitializingGadget, keyboardLayout, log, normalizedKeyboardLayout, restoreFocusTrapNow, safeKeyboardLayout, sendTextViaHID, wakeUsbOnInput]);
 
   useEffect(() => {
     send("getKeyboardLayout", {}, resp => {

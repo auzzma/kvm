@@ -366,6 +366,10 @@ export interface VideoState {
   inputWidth: number;
   inputHeight: number;
   inputFps: number;
+  // Last known non-zero signal resolution (from either decoded video or HDMI
+  // timings) so the no-signal placeholder matches the real display aspect ratio.
+  lastSignalWidth: number;
+  lastSignalHeight: number;
   setVideoInput: (state: { width: number; height: number; fps: number }) => void;
 }
 
@@ -387,14 +391,28 @@ export const useVideoStore = create<VideoState>(set => ({
   setClientSize: (clientWidth, clientHeight) => set({ clientWidth, clientHeight }),
 
   // Resolution
-  setSize: (width, height) => set({ width, height }),
+  setSize: (width, height) =>
+    set(state => ({
+      width,
+      height,
+      lastSignalWidth: width > 0 && height > 0 ? width : state.lastSignalWidth,
+      lastSignalHeight: width > 0 && height > 0 ? height : state.lastSignalHeight,
+    })),
 
   hdmiState: "unknown",
   inputWidth: 0,
   inputHeight: 0,
   inputFps: 0,
+  lastSignalWidth: 0,
+  lastSignalHeight: 0,
   setVideoInput: ({ width, height, fps }) =>
-    set({ inputWidth: width, inputHeight: height, inputFps: fps }),
+    set(state => ({
+      inputWidth: width,
+      inputHeight: height,
+      inputFps: fps,
+      lastSignalWidth: width > 0 && height > 0 ? width : state.lastSignalWidth,
+      lastSignalHeight: width > 0 && height > 0 ? height : state.lastSignalHeight,
+    })),
   setHdmiState: state => {
     if (!state) return;
     const { ready, error } = state;
@@ -425,6 +443,9 @@ interface SettingsState {
 
   fullscreenMode: FullscreenMode;
   setFullscreenMode: (mode: FullscreenMode) => void;
+
+  controlWithoutHdmi: boolean;
+  setControlWithoutHdmi: (enabled: boolean) => void;
 
   isCursorHidden: boolean;
   setCursorVisibility: (enabled: boolean) => void;
@@ -531,6 +552,9 @@ export const useSettingsStore = create(
       fullscreenMode: "page",
       setFullscreenMode: mode => set({ fullscreenMode: mode }),
 
+      controlWithoutHdmi: false,
+      setControlWithoutHdmi: enabled => set({ controlWithoutHdmi: enabled }),
+
       isCursorHidden: false,
       setCursorVisibility: enabled => set({ isCursorHidden: enabled }),
 
@@ -633,6 +657,7 @@ export const useSettingsStore = create(
         // The gesture toggle is a setup-once choice, so it belongs to the browser
         // profile next to the other view preferences.
         merged.touchGestureEnabled = merged.touchGestureEnabled !== false;
+        merged.controlWithoutHdmi = merged.controlWithoutHdmi === true;
         return merged;
       },
     },

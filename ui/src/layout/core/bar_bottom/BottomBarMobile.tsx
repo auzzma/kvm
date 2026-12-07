@@ -12,6 +12,7 @@ import Hdml2SVG from "@assets/second/hdml2.svg?react";
 import UsbSVG from "@assets/second/usb.svg?react";
 import Usb2SVG from "@assets/second/usb2.svg?react";
 import NetworkSVG from "@assets/second/network.svg?react";
+import SuaXinSvg from "@assets/second/shuaxin.svg?react";
 import { useInterval } from "usehooks-ts";
 
 import {
@@ -25,6 +26,7 @@ import {
   useVpnStore,
 } from "@/hooks/stores";
 import { useJsonRpc } from "@/hooks/useJsonRpc";
+import { useUsbWakeup } from "@/hooks/useUsbWakeup";
 import { isUsbUsable } from "@/hooks/usbState";
 import { hdmiStatus, usbStatus } from "@/hooks/connectionStatus";
 import { useUsbEpModeData } from "@/layout/components_bottom/usbepmode/useUsbEpModeData";
@@ -62,8 +64,12 @@ export default function BottomBarMobile() {
   const tunnelEntries = useVpnStore(state => state.tunnelEntries);
   const usbState = useHidStore(state => state.usbState);
   const usbEmulationEnabled = useHidStore(state => state.usbEmulationEnabled);
+  const isReinitializingGadget = useHidStore(state => state.isReinitializingGadget);
   const usbActive = usbEmulationEnabled && isUsbUsable(usbState);
   const usb = usbStatus(usbState, usbEmulationEnabled);
+  const wakeUsb = useUsbWakeup();
+  const [wakingUsb, setWakingUsb] = useState(false);
+  const wakeDisabled = !usbEmulationEnabled || isReinitializingGadget || wakingUsb;
 
   const [hostname, setHostname] = useState("");
   const [activeTab, setActiveTab] = useState<number>(-1);
@@ -139,7 +145,7 @@ export default function BottomBarMobile() {
         </div>
       </div>
 
-      <div className={`h-[38px] w-full flex flex-row flex-wrap items-center justify-start gap-1 px-2 bg-white border-t border-gray-200 ${dark_bg_style_fun(isDark)} border-b ${dark_bd_style}`}>
+      <div className={`min-h-[38px] w-full flex flex-row flex-wrap items-center justify-start gap-1 px-2 bg-white border-t border-gray-200 ${dark_bg_style_fun(isDark)} border-b ${dark_bd_style}`}>
         <Text style={{ fontSize: 12 }}>{hostname}:</Text>
         <div onClick={() => { setDisableFocusTrap(true); toggleSidebarView("HdmiStatus"); }}>
           <ConnectionStatusButton
@@ -155,6 +161,21 @@ export default function BottomBarMobile() {
             text={$at("USB")}
             isActive={usbActive}
             color={usb.color}
+          />
+        </div>
+        <div
+          onClick={() => {
+            if (wakeDisabled) return;
+            setWakingUsb(true);
+            wakeUsb(() => setWakingUsb(false));
+          }}
+        >
+          <ConnectionStatusButton
+            icon={<SuaXinSvg className={`h-[13px] w-[13px]${wakingUsb ? " animate-spin" : ""}`} />}
+            text={$at("Try Wakeup")}
+            isActive={false}
+            disabled={wakeDisabled}
+            color={isDark ? "rgba(226, 232, 240, 1)" : "rgba(51, 65, 85, 1)"}
           />
         </div>
         <div onClick={() => { setDisableFocusTrap(true); toggleSidebarView("RemoteStatus"); }}>
@@ -222,14 +243,16 @@ interface ConnectionStatusButtonProps {
   isActive: boolean;
   /** Overrides the derived active/inactive colour, used for the stopped state. */
   color?: string;
+  disabled?: boolean;
 }
 
-function ConnectionStatusButton({ icon, text, isActive, color }: ConnectionStatusButtonProps) {
+function ConnectionStatusButton({ icon, text, isActive, color, disabled }: ConnectionStatusButtonProps) {
   return (
     <AntdButton
       icon={icon}
       type="text"
       size="small"
+      disabled={disabled}
       style={{
         display: "flex",
         alignItems: "center",

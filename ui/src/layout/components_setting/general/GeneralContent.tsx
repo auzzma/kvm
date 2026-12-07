@@ -25,9 +25,16 @@ export default function SettingsGeneral() {
   const setLanguage = useSettingsStore(state => state.setLanguage);
   const fullscreenMode = useSettingsStore(state => state.fullscreenMode);
   const setFullscreenMode = useSettingsStore(state => state.setFullscreenMode);
+  const controlWithoutHdmi = useSettingsStore(state => state.controlWithoutHdmi);
+  const setControlWithoutHdmi = useSettingsStore(state => state.setControlWithoutHdmi);
+  const noSignalControlLabel = $at("Keyboard and mouse without HDMI");
 
   const handleFullscreenModeChange = (value: string) => {
     setFullscreenMode(value as FullscreenMode);
+  };
+
+  const handleControlWithoutHdmiChange = (value: string) => {
+    setControlWithoutHdmi(value === "on");
   };
 
   // Language Change Handler
@@ -131,6 +138,25 @@ export default function SettingsGeneral() {
         </SettingsItem>
       </div>
 
+      <div className="space-y-4">
+        <SettingsItem
+          title={noSignalControlLabel}
+          description={$at("Show a black No signal screen and keep keyboard and mouse controls available.")}
+          className={`${isMobile ? "w-full flex-col" : ""}`}
+        >
+          <div className={`space-y-2 ${isMobile ? "w-full" : "w-[37%]"}`}>
+            <Select
+              aria-label={noSignalControlLabel}
+              value={controlWithoutHdmi ? "on" : "off"}
+              onChange={handleControlWithoutHdmiChange}
+              className={`!w-full !h-[36px]`}
+            >
+              <Option value="on" className={dark_font_style}>{$at("On")}</Option>
+              <Option value="off" className={dark_font_style}>{$at("Off")}</Option>
+            </Select>
+          </div>
+        </SettingsItem>
+      </div>
     </div>
   );
 }

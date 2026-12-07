@@ -5,6 +5,7 @@ import VirtualKeyboard from "@components/VirtualKeyboard";
 import {
   HDMIErrorOverlay,
   LoadingVideoOverlay,
+  NoSignalPlaceholder,
   NoAutoplayPermissionsOverlay,
   PointerLockBar,
 } from "@components/VideoOverlay";
@@ -16,7 +17,7 @@ import { useFullscreen } from "@/layout/core/desktop/hooks/useFullscreen";
 import { useKeyboardEvents } from "@/layout/core/desktop/hooks/useKeyboardEvents";
 import { useMouseEvents } from "@/layout/core/desktop/hooks/useMouseEvents";
 import { usesAbsolutePosition } from "@/hooks/mouseMode";
-import { useVideoOverlays } from "@/layout/core/desktop/hooks/useVideoOverlays";
+import { useNoSignalBoxStyle, useVideoOverlays } from "@/layout/core/desktop/hooks/useVideoOverlays";
 import { VideoContainer } from "@components/Video/VideoContainer";
 import { VideoElement } from "@components/Video/VideoElement";
 import StatsTobbar from "@components/Sidebar/StatsTopbar";
@@ -51,6 +52,7 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
   const videoElm = useRef<HTMLVideoElement>(null);
   const audioElm = useRef<HTMLAudioElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const zoomContainerRef = useRef<HTMLDivElement>(null);
   const pasteCaptureRef = useRef<HTMLTextAreaElement>(null);
   const isReinitializingGadget = useHidStore(state => state.isReinitializingGadget);
@@ -81,12 +83,15 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
   const { handleGlobalPaste } = usePasteHandler(pasteCaptureRef as React.RefObject<HTMLTextAreaElement>);
   const keyboardEvents = useKeyboardEvents(pasteCaptureRef as React.RefObject<HTMLTextAreaElement>, isReinitializingGadget);
   const [virtualMouseActive, setVirtualMouseActive] = useState(false);
-  const mouseEvents = useMouseEvents(videoElm as React.RefObject<HTMLVideoElement>, pointerLock, touchZoom, virtualMouseActive, 0);
+  const overlays = useVideoOverlays(videoStream, pointerLock, videoEffects);
+  const noSignalBoxStyle = useNoSignalBoxStyle(viewportRef, overlays.showNoSignalPlaceholder);
+  const mouseEvents = useMouseEvents(videoElm as React.RefObject<HTMLVideoElement>, pointerLock, touchZoom, {
+    disableTouchClick: virtualMouseActive,
+    useViewportCoordinates: overlays.showNoSignalPlaceholder,
+  });
   useEffect(() => {
     touchScrollRef.current = mouseEvents.sendWheelReport;
   }, [mouseEvents.sendWheelReport]);
-  const overlays = useVideoOverlays(videoStream, pointerLock, videoEffects);
-
   const forceHttp = useSettingsStore(state => state.forceHttp);
   const changeInputMode = useChangeInputMode();
   const changingUsbConfig = useUsbDeviceConfigStore(state => state.loading);
@@ -110,6 +115,8 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
 
   const updateButtons = (mask: number, isDown: boolean) => {
     if (isReinitializingGadget) return;
+    if (isDown && mouseEvents.wakeUsbOnInput("mouse")) return;
+    if (!isDown && (activeButtonsRef.current & mask) === 0) return;
 
     let newButtons = activeButtonsRef.current;
     if (isDown) {
@@ -131,9 +138,10 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
   // the host and drops the drag (window move, rubber-band selection) mid-gesture.
   const moveVirtualRelative = useCallback(
     (dx: number, dy: number) => {
+      if (mouseEvents.wakeUsbOnInput("mouse")) return;
       mouseEvents.sendVirtualRelativeMovement(dx, dy, activeButtonsRef.current);
     },
-    [mouseEvents.sendVirtualRelativeMovement],
+    [mouseEvents.sendVirtualRelativeMovement, mouseEvents.wakeUsbOnInput],
   );
 
   // Joystick deltas are pixel based, but absolute modes must move the cursor
@@ -142,6 +150,7 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
   const moveVirtualAbsolute = useCallback(
     (dxNorm: number, dyNorm: number) => {
       if (isReinitializingGadget) return;
+      if (mouseEvents.wakeUsbOnInput("mouse")) return;
       const current = lastAbsPosRef.current;
       const next = {
         x: Math.min(1, Math.max(0, current.x + dxNorm)),
@@ -150,7 +159,7 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
       lastAbsPosRef.current = next;
       mouseEvents.sendAbsMouseMovement(next.x, next.y, activeButtonsRef.current);
     },
-    [isReinitializingGadget, mouseEvents.sendAbsMouseMovement],
+    [isReinitializingGadget, mouseEvents.sendAbsMouseMovement, mouseEvents.wakeUsbOnInput],
   );
 
   useEffect(() => {
@@ -261,12 +270,15 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
                 <PointerLockBar show={overlays.showPointerLockBar} />
 
                 <div
+                  ref={viewportRef}
                   className={`relative h-full w-full  flex items-center justify-center overflow-hidden`}>
                   <div
                       ref={zoomContainerRef}
                       className={cx("relative flex h-full w-full items-center justify-center ", dark_bg_desktop)}
                       style={{
-                          transform: `translate(${touchZoom.mobileTx}px, ${touchZoom.mobileTy}px) scale(${touchZoom.mobileScale})`,
+                          transform: overlays.showNoSignalPlaceholder
+                            ? undefined
+                            : `translate(${touchZoom.mobileTx}px, ${touchZoom.mobileTy}px) scale(${touchZoom.mobileScale})`,
                           transformOrigin: "center center",
                           touchAction: "none",
                       }}
@@ -274,14 +286,14 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
                       <VideoElement
                         ref={videoElm}
                         onPlaying={videoStream.onVideoPlaying}
-                        style={videoEffects.videoStyle}
+                        style={overlays.showNoSignalPlaceholder ? noSignalBoxStyle : videoEffects.videoStyle}
                         className={cx(
-                          `h-full  w-full  ${dark_bg_style_fun(isDark)} object-contain transition-all duration-1000`,
+                          `h-full  w-full  ${dark_bg_style_fun(isDark)} object-contain transition-opacity duration-300`,
                           {
                             "cursor-none": videoEffects.settings.isCursorHidden,
                             "pointer-events-none": isOcrMode,
                             "opacity-0": overlays.shouldHideVideo,
-                            "opacity-60!": overlays.showPointerLockBar,
+                            "opacity-60!": overlays.showPointerLockBar && !overlays.showNoSignalPlaceholder,
                             "animate-slideUpFade  dark:border-slate-300/20":
                             videoStream.isPlaying,
                           },
@@ -309,6 +321,14 @@ export default function MobileDesktop({ isFullscreen }: { isFullscreen?: number 
                       </div>
                     )}
                   </div>
+                  {overlays.showNoSignalPlaceholder && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <NoSignalPlaceholder
+                        style={noSignalBoxStyle}
+                        showPointerLockHint={overlays.showNoSignalPointerLockHint}
+                      />
+                    </div>
+                  )}
                   <div className="pointer-events-none absolute inset-0">
                     <VirtualMouseOverlay
                       isDark={isDark}

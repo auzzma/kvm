@@ -4,6 +4,7 @@ import VirtualKeyboard from "@components/VirtualKeyboard";
 import {
   HDMIErrorOverlay,
   LoadingVideoOverlay,
+  NoSignalPlaceholder,
   NoAutoplayPermissionsOverlay,
   PointerLockBar,
 } from "@components/VideoOverlay";
@@ -15,7 +16,7 @@ import { usePointerLock } from "@/layout/core/desktop/hooks/usePointerLock";
 import { useFullscreen } from "@/layout/core/desktop/hooks/useFullscreen";
 import { useKeyboardEvents } from "@/layout/core/desktop/hooks/useKeyboardEvents";
 import { useMouseEvents } from "@/layout/core/desktop/hooks/useMouseEvents";
-import { useVideoOverlays } from "@/layout/core/desktop/hooks/useVideoOverlays";
+import { useNoSignalBoxStyle, useVideoOverlays } from "@/layout/core/desktop/hooks/useVideoOverlays";
 import { VideoContainer } from "@components/Video/VideoContainer";
 import { VideoElement } from "@components/Video/VideoElement";
 import StatsTobbar from "@components/Sidebar/StatsTopbar";
@@ -31,6 +32,7 @@ export default function PCDesktop({ isFullscreen }: { isFullscreen?: number }) {
   const videoElm = useRef<HTMLVideoElement>(null);
   const audioElm = useRef<HTMLAudioElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const zoomContainerRef = useRef<HTMLDivElement>(null);
   const pasteCaptureRef = useRef<HTMLTextAreaElement>(null);
 
@@ -67,8 +69,11 @@ export default function PCDesktop({ isFullscreen }: { isFullscreen?: number }) {
   const { handleGlobalPaste } = usePasteHandler(pasteCaptureRef as React.RefObject<HTMLTextAreaElement>);
 
   const keyboardEvents = useKeyboardEvents(pasteCaptureRef as React.RefObject<HTMLTextAreaElement>, isReinitializingGadget);
-  const mouseEvents = useMouseEvents(videoElm as React.RefObject<HTMLVideoElement>, pointerLock, touchZoom);
   const overlays = useVideoOverlays(videoStream, pointerLock, videoEffects);
+  const noSignalBoxStyle = useNoSignalBoxStyle(viewportRef, overlays.showNoSignalPlaceholder);
+  const mouseEvents = useMouseEvents(videoElm as React.RefObject<HTMLVideoElement>, pointerLock, touchZoom, {
+    useViewportCoordinates: overlays.showNoSignalPlaceholder,
+  });
 
   useEffect(() => {
     const keyboardCleanup = keyboardEvents.setupKeyboardEvents();
@@ -104,12 +109,15 @@ export default function PCDesktop({ isFullscreen }: { isFullscreen?: number }) {
                 <PointerLockBar show={overlays.showPointerLockBar} />
 
                 <div
+                  ref={viewportRef}
                   className={`relative  mx-4  my-2 flex items-center justify-center overflow-hidden`}>
                   <div
                     ref={zoomContainerRef}
                     className="relative flex h-full w-full items-center justify-center "
                     style={{
-                        transform: `translate(${touchZoom.mobileTx}px, ${touchZoom.mobileTy}px) scale(${touchZoom.mobileScale})`,
+                        transform: overlays.showNoSignalPlaceholder
+                          ? undefined
+                          : `translate(${touchZoom.mobileTx}px, ${touchZoom.mobileTy}px) scale(${touchZoom.mobileScale})`,
                         transformOrigin: "center center",
                         touchAction: "none",
                     }}
@@ -117,14 +125,15 @@ export default function PCDesktop({ isFullscreen }: { isFullscreen?: number }) {
                     <VideoElement
                       ref={videoElm}
                       onPlaying={videoStream.onVideoPlaying}
-                      style={videoEffects.videoStyle}
+                      style={overlays.showNoSignalPlaceholder ? noSignalBoxStyle : videoEffects.videoStyle}
                       className={cx(
-                         `max-h-full min-h-[384px] max-w-full min-w-[512px]  object-contain transition-all duration-1000`,
+                         `max-h-full min-h-[384px] max-w-full min-w-[512px]  object-contain transition-opacity duration-300`,
                         {
                            "cursor-none": videoEffects.settings.isCursorHidden,
                            "pointer-events-none": isOcrMode,
                            "opacity-0": overlays.shouldHideVideo,
-                           "opacity-60!": overlays.showPointerLockBar,
+                           "min-h-0! min-w-0!": overlays.showNoSignalPlaceholder,
+                           "opacity-60!": overlays.showPointerLockBar && !overlays.showNoSignalPlaceholder,
                            "animate-slideUpFade  shadow-xs ":
                            videoStream.isPlaying,
                         },
@@ -151,6 +160,14 @@ export default function PCDesktop({ isFullscreen }: { isFullscreen?: number }) {
                       </div>
                     )}
                   </div>
+                  {overlays.showNoSignalPlaceholder && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <NoSignalPlaceholder
+                        style={noSignalBoxStyle}
+                        showPointerLockHint={overlays.showNoSignalPointerLockHint}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <VirtualKeyboard />

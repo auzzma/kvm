@@ -14,6 +14,7 @@ import { useReactAt } from "i18n-auto-extractor/react";
 import { Button as AntdButton, Typography } from "antd";
 import { useInterval } from "usehooks-ts";
 import StateSvg from "@assets/second/state.svg?react";
+import SuaXinSvg from "@assets/second/shuaxin.svg?react";
 
 import {
   NetworkSettings,
@@ -36,6 +37,7 @@ import UsbDrawerPanel from "@/layout/core/bar_bottom/UsbDrawerPanel";
 import NetworkSVG from "@assets/second/network.svg?react";
 import HdmiStatusPanel from "@/layout/core/bar_bottom/HdmiStatusPanel";
 import { useJsonRpc } from "@/hooks/useJsonRpc";
+import { useUsbWakeup } from "@/hooks/useUsbWakeup";
 import { isUsbUsable } from "@/hooks/usbState";
 import { hdmiStatus, usbStatus } from "@/hooks/connectionStatus";
 import { dark_bg2_style, selected_bt_bg } from "@/layout/theme_color";
@@ -63,8 +65,12 @@ export default function BottomBarPC() {
   // Emulation off means the gadget is deliberately stopped: the bar shows it in
   // the warning colour rather than as a healthy green link.
   const usbEmulationEnabled = useHidStore(state => state.usbEmulationEnabled);
+  const isReinitializingGadget = useHidStore(state => state.isReinitializingGadget);
   const usbActive = usbEmulationEnabled && isUsbUsable(usbState);
   const usb = usbStatus(usbState, usbEmulationEnabled);
+  const wakeUsb = useUsbWakeup();
+  const [wakingUsb, setWakingUsb] = useState(false);
+  const wakeDisabled = !usbEmulationEnabled || isReinitializingGadget || wakingUsb;
   const hdmiState = useVideoStore(state => state.hdmiState);
   const hdmi = hdmiStatus(hdmiState);
   const inputWidth = useVideoStore(state => state.inputWidth);
@@ -155,6 +161,29 @@ export default function BottomBarPC() {
                 />
               )}
             />
+
+            <button
+              type="button"
+              disabled={wakeDisabled}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => {
+                if (wakeDisabled) return;
+                setWakingUsb(true);
+                wakeUsb(() => setWakingUsb(false));
+              }}
+              className={`flex h-[24px] items-center justify-center text-xs transition-colors ${
+                wakeDisabled
+                  ? "cursor-not-allowed opacity-45"
+                  : "cursor-pointer text-slate-700 hover:bg-[rgba(0,0,0,0.06)] dark:text-slate-200 dark:hover:bg-[rgba(255,255,255,0.06)]"
+              }`}
+            >
+              <span className="flex items-center justify-center pl-2 pr-1.5">
+                <SuaXinSvg className={`h-[14px] w-[14px]${wakingUsb ? " animate-spin" : ""}`} />
+              </span>
+              <span className="pr-2" style={{ position: "relative", top: "1px" }}>
+                {$at("Try Wakeup")}
+              </span>
+            </button>
 
             <BottomPopoverButton
               buttonIconNode={(

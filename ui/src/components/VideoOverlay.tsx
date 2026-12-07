@@ -261,6 +261,32 @@ export function PeerConnectionDisconnectedOverlay({
   );
 }
 
+interface NoSignalPlaceholderProps {
+  readonly style?: React.CSSProperties;
+  readonly showPointerLockHint?: boolean;
+}
+
+export function NoSignalPlaceholder({
+  style,
+  showPointerLockHint = false,
+}: NoSignalPlaceholderProps) {
+  const { $at } = useReactAt();
+  return (
+    <div
+      role="status"
+      style={style}
+      className={`pointer-events-none select-none flex flex-col items-center justify-center gap-y-2 bg-black text-gray-400 ${isMobile ? "" : "rounded-md"}`}
+    >
+      <span className="text-lg font-bold">No Signal</span>
+      {showPointerLockHint && (
+        <span className="px-4 text-center text-xs text-gray-500">
+          {$at("Click on the video to enable mouse control")}
+        </span>
+      )}
+    </div>
+  );
+}
+
 interface HDMIErrorOverlayProps {
   readonly show: boolean;
   readonly hdmiState: string;

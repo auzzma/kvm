@@ -153,7 +153,7 @@ interface OcrOverlayProps {
 }
 
 export default function OcrOverlay({ videoRef, containerRef }: OcrOverlayProps) {
-  const { width: videoWidth, height: videoHeight } = useVideoStore();
+  const { width: videoWidth, height: videoHeight, hdmiState } = useVideoStore();
   const isOcrMode = useUiStore(state => state.isOcrMode);
   const setOcrMode = useUiStore(state => state.setOcrMode);
   const setDisableVideoFocusTrap = useUiStore(state => state.setDisableVideoFocusTrap);
@@ -186,14 +186,20 @@ export default function OcrOverlay({ videoRef, containerRef }: OcrOverlayProps) 
           || activeElement.tagName === "TEXTAREA"
           || activeElement.isContentEditable);
       if (isEditable) return;
-      if (videoWidth === 0 || videoHeight === 0) return;
+      if (hdmiState !== "ready" || videoWidth === 0 || videoHeight === 0) return;
       e.preventDefault();
       e.stopPropagation();
       setOcrMode(!isOcrMode);
     };
     document.addEventListener("keydown", handleKeyDown, { capture: true });
     return () => document.removeEventListener("keydown", handleKeyDown, { capture: true });
-  }, [isOcrMode, ocrShortcut, ocrShortcutEnabled, setOcrMode, videoWidth, videoHeight]);
+  }, [hdmiState, isOcrMode, ocrShortcut, ocrShortcutEnabled, setOcrMode, videoWidth, videoHeight]);
+
+  useEffect(() => {
+    if (isOcrMode && hdmiState !== "ready") {
+      setOcrMode(false);
+    }
+  }, [hdmiState, isOcrMode, setOcrMode]);
 
   const closeOverlay = useCallback(() => {
     if (status === "processing" || status === "result") {

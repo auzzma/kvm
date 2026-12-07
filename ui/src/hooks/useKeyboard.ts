@@ -15,6 +15,8 @@ import {
 } from "@/hooks/hidRpc";
 import { useHidRpc } from "@/hooks/useHidRpc";
 import { useJsonRpc } from "@/hooks/useJsonRpc";
+import { isUsbConfigured } from "@/hooks/usbState";
+import { useWakeUsbOnInput } from "@/hooks/useUsbWakeup";
 import { keys, modifiers } from "@/keyboardMappings";
 
 // Modifier bits for Control and GUI (Command), left and right sides.
@@ -69,6 +71,7 @@ export type MacroSteps = MacroStep[];
 
 export default function useKeyboard() {
   const [send] = useJsonRpc();
+  const wakeUsbOnInput = useWakeUsbOnInput();
 
   const rpcDataChannel = useRTCStore(state => state.rpcDataChannel);
   const rpcHidChannel = useRTCStore(state => state.rpcHidChannel);
@@ -128,22 +131,29 @@ export default function useKeyboard() {
   });
 
   const sendKeyboardEvent = useCallback(
-    (keys: number[], modifiers: number[], forceRelease = false) => {
-      if (!forceHttp && rpcDataChannel?.readyState !== "open") return;
+    (keys: number[], modifiers: number[], forceRelease = false): boolean => {
+      if (!forceHttp && rpcDataChannel?.readyState !== "open") return false;
       // Don't send keyboard events while reinitializing gadget
-      if (isReinitializingGadget) return;
+      if (isReinitializingGadget) return false;
       // The keyboard interface is switched off, so /dev/hidg0 does not exist
       // either. Nothing can reach the host, and a forced release is pointless
       // when the interface itself is gone: each attempt only logs a write
       // failure and, via the device-side missing-HID watchdog, can drag the
       // gadget into a rebuild loop. Drop everything, releases included.
-      if (!keyboardEnabled) return;
+      if (!keyboardEnabled) return false;
+      if (!forceRelease && (keys.length > 0 || modifiers.length > 0) && wakeUsbOnInput("keyboard")) return false;
       // A release must never be dropped *while the interface still exists*. If
       // the report that pressed a key goes out and the matching empty report is
       // swallowed here, the host keeps the key latched and auto-repeats it
       // forever. Losing a release is far worse than sending one while the
       // gadget is momentarily not configured.
-      if (!forceRelease && usbState !== "configured") return;
+      if (!isUsbConfigured(usbState)) {
+        if (!forceRelease) return false;
+        // Skip orphaned releases when nothing was ever sent as pressed (e.g.
+        // keyup after a wake-swallowed keydown, or blur while suspended).
+        const { activeKeys, activeModifiers } = useHidStore.getState();
+        if (activeKeys.length === 0 && activeModifiers.length === 0) return false;
+      }
       // Bitwise OR, not addition: the modifier byte is a bitmask, so adding
       // duplicate values would corrupt it.
       let accModifier = modifiers.reduce((acc, val) => acc | val, 0);
@@ -162,7 +172,7 @@ export default function useKeyboard() {
         send("keyboardReport", { keys, modifier: accModifier }, resp => {
           if ("error" in resp) {
             const msg = (resp.error.data as string) || resp.error.message || "";
-            if (msg.includes("cannot send after transport endpoint shutdown") && usbState === "configured") {
+            if (msg.includes("cannot send after transport endpoint shutdown") && isUsbConfigured(usbState)) {
               notifications.error("Please check if the cable and connection are stable.", { duration: 5000 });
             }
           }
@@ -171,14 +181,17 @@ export default function useKeyboard() {
 
       // We do this for the info bar to display the currently pressed keys for the user
       updateActiveKeysAndModifiers({ keys: keys, modifiers: modifiers });
+      return true;
     },
-    [forceHttp, rpcDataChannel?.readyState, rpcHidReady, reportKeyboardEvent, send, updateActiveKeysAndModifiers, isReinitializingGadget, usbState, keyboardEnabled, swapCommandControl],
+    [forceHttp, rpcDataChannel?.readyState, rpcHidReady, reportKeyboardEvent, send, updateActiveKeysAndModifiers, isReinitializingGadget, usbState, keyboardEnabled, swapCommandControl, wakeUsbOnInput],
   );
 
   // Send per-key press/release
   const sendKeypress = useCallback(
     (key: number, press: boolean) => {
-      if (isReinitializingGadget || usbState !== "configured") return;
+      if (isReinitializingGadget || !keyboardEnabled) return;
+      if (press && wakeUsbOnInput("keyboard")) return;
+      if (!isUsbConfigured(usbState)) return;
 
       // Legacy: simulate device-side key handling
       // This maintains the 6-key buffer on the frontend for legacy compatibility
@@ -186,7 +199,7 @@ export default function useKeyboard() {
       const modifier = press ? 0 : 0; // Simplified - would need proper modifier tracking
       sendKeyboardEvent(press ? [key] : [], [modifier], !press);
     },
-    [isReinitializingGadget, usbState, sendKeyboardEvent]
+    [isReinitializingGadget, keyboardEnabled, usbState, sendKeyboardEvent, wakeUsbOnInput]
   );
 
   const resetKeyboardState = useCallback(() => {
@@ -195,11 +208,14 @@ export default function useKeyboard() {
     // Only write when it actually holds something - an unconditional store write
     // re-renders every subscriber and, with the cleanup below, used to fan a
     // single state flap into a stream of empty reports.
-    const { activeKeys, activeModifiers } = useHidStore.getState();
-    if (activeKeys.length > 0 || activeModifiers.length > 0) {
+    const { activeKeys, activeModifiers, usbState: currentUsbState } = useHidStore.getState();
+    const hadHeldKeys = activeKeys.length > 0 || activeModifiers.length > 0;
+    if (hadHeldKeys || isUsbConfigured(currentUsbState)) {
+      sendKeyboardEvent([], [], true);
+    }
+    if (hadHeldKeys) {
       updateActiveKeysAndModifiers({ keys: [], modifiers: [] });
     }
-    sendKeyboardEvent([], [], true);
   }, [sendKeyboardEvent, updateActiveKeysAndModifiers]);
 
   // Cleanup on unmount. The latest callback goes through a ref so this effect
@@ -367,10 +383,13 @@ export default function useKeyboard() {
 
   const executeMacro = useCallback(
     async (steps: MacroSteps) => {
+      if (isReinitializingGadget || !keyboardEnabled) return;
+      if (wakeUsbOnInput("keyboard")) return;
+      if (!isUsbConfigured(usbState)) return;
       if (rpcHidReady) return executeMacroRemote(steps);
       return executeMacroClientSide(steps);
     },
-    [rpcHidReady, executeMacroRemote, executeMacroClientSide],
+    [isReinitializingGadget, keyboardEnabled, wakeUsbOnInput, usbState, rpcHidReady, executeMacroRemote, executeMacroClientSide],
   );
 
   const cancelExecuteMacro = useCallback(async () => {

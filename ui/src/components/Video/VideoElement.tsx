@@ -23,11 +23,11 @@ export const VideoElement = forwardRef<HTMLVideoElement, VideoElementProps>(
       }
     };
 
-    const mergedStyle = {
-      ...style,
+    const mergedStyle: React.CSSProperties = {
       maxWidth: '100vw',
       width: '100vw',
       height: 'auto',
+      ...style,
     };
 
     return (

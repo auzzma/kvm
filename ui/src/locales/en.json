@@ -906,5 +906,8 @@
   "1384e50552": "Verifying...",
   "c59bdac0f7": "Developer mode is required",
   "2f0c9edb4b": "Developer mode required",
-  "cdee7f9090": "The KVM terminal runs a shell on this device. Turn on Developer Mode in Settings > Advanced to use it."
+  "cdee7f9090": "The KVM terminal runs a shell on this device. Turn on Developer Mode in Settings > Advanced to use it.",
+  "d593c1065f": "Keyboard and mouse without HDMI",
+  "d74045ae28": "Show a black No signal screen and keep keyboard and mouse controls available.",
+  "521c36a31c": "On"
 }

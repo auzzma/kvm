@@ -5,6 +5,8 @@ import { MAX_TOUCH_CONTACTS, PEN_FLAGS } from "@/hooks/hidRpc";
 import { usesAbsolutePosition } from "@/hooks/mouseMode";
 import { useJsonRpc } from "@/hooks/useJsonRpc";
 import { useHidRpc } from "@/hooks/useHidRpc";
+import { isUsbConfigured } from "@/hooks/usbState";
+import { useWakeUsbOnInput } from "@/hooks/useUsbWakeup";
 import { useMouseStore, useSettingsStore, useVideoStore, useHidStore } from "@/hooks/stores";
 import { BUTTON_LEFT, BUTTON_RIGHT } from "@/utils/touchGesture";
 
@@ -40,10 +42,10 @@ export const useMouseEvents = (
     activeTouchPointers: React.MutableRefObject<Map<number, { x: number; y: number }>>;
     lastPanPoint: React.MutableRefObject<{ x: number; y: number } | null>;
   },
-  disableTouchClick?: boolean,
-  externalButtons = 0
+  { disableTouchClick = false, externalButtons = 0, useViewportCoordinates = false } = {},
 ) => {
   const [, sendNotification] = useJsonRpc();
+  const wakeUsbOnInput = useWakeUsbOnInput();
   // Mouse reports prefer the binary HID channel; JSON-RPC stays as the fallback
   // for devices whose firmware predates the hidrpc handshake.
   const {
@@ -84,6 +86,9 @@ export const useMouseEvents = (
   // One release report per two-finger gesture. Cleared once the pointers drop
   // below two, so the next gesture releases again.
   const multiTouchReleaseSentRef = useRef(false);
+  // Pointers whose pointerdown was consumed to wake a suspended USB bus; drop
+  // their matching pointerup/pointercancel so no orphan report hits the bus.
+  const wakeConsumedPointersRef = useRef<Set<number>>(new Set());
 
   const calcDelta = (pos: number) => {
     const sensitivity = settings.mouseSensitivity || 1.0;
@@ -99,6 +104,7 @@ export const useMouseEvents = (
       // The mouse interfaces are switched off on the device. Reporting movement
       // would only fail and can retrigger a gadget reinitialization.
       if (!mouseEnabled) return;
+      if (!isUsbConfigured(useHidStore.getState().usbState)) return;
       const dx = calcDelta(x);
       const dy = calcDelta(y);
       if (rpcHidReady) {
@@ -122,6 +128,7 @@ export const useMouseEvents = (
       // The mouse interfaces are switched off on the device. Reporting movement
       // would only fail and can retrigger a gadget reinitialization.
       if (!mouseEnabled) return;
+      if (!isUsbConfigured(useHidStore.getState().usbState)) return;
       if (rpcHidReady) {
         reportAbsMouseEvent(x, y, buttons);
       } else {
@@ -142,6 +149,7 @@ export const useMouseEvents = (
       if (settings.mouseMode !== "digitizer-stylus") return;
       if (isReinitializingGadget) return;
       if (!mouseEnabled) return;
+      if (!isUsbConfigured(useHidStore.getState().usbState)) return;
 
       // A pen reports its secondary button through the barrel switch, but a host
       // only turns that into a context menu while the tip is on the surface: a
@@ -187,6 +195,7 @@ export const useMouseEvents = (
     if (settings.mouseMode !== "touch-screen") return;
     if (isReinitializingGadget) return;
     if (!mouseEnabled) return;
+    if (!isUsbConfigured(useHidStore.getState().usbState)) return;
 
     const contacts = Array.from(activeTouchesRef.current.values()).map(touch => ({
       id: touch.slot,
@@ -299,7 +308,7 @@ export const useMouseEvents = (
     (clientX: number, clientY: number) => {
       const videoElmRefValue = videoElm.current;
       if (!videoElmRefValue) return null;
-      if (!videoWidth || !videoHeight) return null;
+      if (!useViewportCoordinates && (!videoWidth || !videoHeight)) return null;
 
       const rect = videoElmRefValue.getBoundingClientRect();
       const displayedWidth = rect.width;
@@ -307,7 +316,7 @@ export const useMouseEvents = (
       if (!displayedWidth || !displayedHeight) return null;
 
       const videoElementAspectRatio = displayedWidth / displayedHeight;
-      const videoStreamAspectRatio = videoWidth / videoHeight;
+      const videoStreamAspectRatio = useViewportCoordinates ? videoElementAspectRatio : videoWidth / videoHeight;
 
       let effectiveWidth = displayedWidth;
       let effectiveHeight = displayedHeight;
@@ -335,7 +344,7 @@ export const useMouseEvents = (
         y: Math.round(((clampedY - offsetY) / effectiveHeight) * 32767),
       };
     },
-    [videoElm, videoWidth, videoHeight],
+    [videoElm, videoWidth, videoHeight, useViewportCoordinates],
   );
 
   // Where a resolved touch gesture is delivered: the same absolute report the
@@ -580,6 +589,8 @@ export const useMouseEvents = (
       const clampedX = Math.max(-127, Math.min(127, wheelX));
 
       if (clampedY === 0 && clampedX === 0) return;
+      if (wakeUsbOnInput("mouse")) return;
+      if (!isUsbConfigured(useHidStore.getState().usbState)) return;
 
       sendNotification("wheelReport", { wheelY: clampedY, wheelX: clampedX });
 
@@ -587,7 +598,7 @@ export const useMouseEvents = (
         wheelThrottleUntilRef.current = Date.now() + settings.scrollThrottling;
       }
     },
-    [sendNotification, settings, isReinitializingGadget, mouseEnabled],
+    [sendNotification, settings, isReinitializingGadget, mouseEnabled, wakeUsbOnInput],
   );
 
   const mouseWheelHandler = useCallback(
@@ -636,6 +647,7 @@ export const useMouseEvents = (
 
     if (settings.mouseMode === "digitizer-stylus") {
       if (!rpcHidReady || !mouseEnabled || isReinitializingGadget) return;
+      if (!isUsbConfigured(useHidStore.getState().usbState)) return;
       // Flags without In Range take the pen off the surface.
       reportPenEvent(lastPointerRef.current.x, lastPointerRef.current.y, 0, 0);
       return;
@@ -701,10 +713,23 @@ export const useMouseEvents = (
     const abortController = new AbortController();
     const signal = abortController.signal;
 
-    const eventHandler = (e: Event) => {
-      if (handlerRef.current) {
-        handlerRef.current(e as any);
+    const eventHandler = (e: PointerEvent) => {
+      if (e.type === "pointerup" || e.type === "pointercancel") {
+        if (wakeConsumedPointersRef.current.delete(e.pointerId)) return;
+        handlerRef.current(e);
+        return;
       }
+      const isMultiTouch =
+        e.pointerType === "touch" &&
+        !!touchZoom &&
+        touchZoom.activeTouchPointers.current.size >= 2;
+      if (!isMultiTouch && (e.type === "pointerdown" || e.type === "pointermove") && wakeUsbOnInput("mouse")) {
+        if (e.type === "pointerdown") {
+          wakeConsumedPointersRef.current.add(e.pointerId);
+        }
+        return;
+      }
+      handlerRef.current(e);
     };
 
     videoElmRefValue.addEventListener("pointermove", eventHandler, { signal });
@@ -752,6 +777,7 @@ export const useMouseEvents = (
       pendingAbsMouseRef.current = null;
       touchReleaseTimersRef.current.forEach(timer => window.clearTimeout(timer));
       touchReleaseTimersRef.current.clear();
+      wakeConsumedPointersRef.current.clear();
       abortController.abort();
     };
   }, [
@@ -761,7 +787,8 @@ export const useMouseEvents = (
     // Removed relMouseMoveHandler and absMouseMoveHandler from dependencies to prevent re-binding
     mouseWheelHandler,
     pointerLock,
-    resetMousePosition
+    resetMousePosition,
+    wakeUsbOnInput,
   ]);
 
   return {
@@ -769,5 +796,6 @@ export const useMouseEvents = (
     sendVirtualRelativeMovement,
     sendAbsMouseMovement,
     sendWheelReport,
+    wakeUsbOnInput,
   };
 };
