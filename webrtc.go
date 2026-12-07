@@ -524,9 +524,6 @@ func onFirstSessionConnected() {
 	}
 }
 
-// keyboardClearStateKeys is an all-keys-up report; the HID report has six slots.
-var keyboardClearStateKeys = make([]uint8, 6)
-
 func onLastSessionDisconnected() {
 	// keep the native stream running when HTTP /video/stream subscribers are still watching
 	if videoBroadcaster.SubscriberCount() == 0 {
