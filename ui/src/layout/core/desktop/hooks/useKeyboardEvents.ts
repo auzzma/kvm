@@ -114,11 +114,6 @@ export const useKeyboardEvents = (
   const keyDownHandler = useCallback(async (e: KeyboardEvent) => {
     if (isOcrMode) return;
     if (pasteShortcutEnabled && eventMatchesShortcut(e, pasteShortcut)) {
-      if (isReinitializingGadget) return;
-      if (pasteCaptureRef && pasteCaptureRef.current) {
-        pasteCaptureRef.current.value = "";
-        pasteCaptureRef.current.focus();
-      }
       return;
     }
     if (isReinitializingGadget) return;

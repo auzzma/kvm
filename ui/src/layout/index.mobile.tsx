@@ -1114,6 +1114,12 @@ useEffect(() => {
         >
           <div className="absolute top-0">
             <button className="absolute top-0  bg-fuchsia-300" tabIndex={-1} id="videoFocusTrap" />
+            <textarea
+              id="pasteCaptureTarget"
+              aria-hidden="true"
+              tabIndex={-1}
+              style={{ position: "fixed", left: -9999, top: -9999, width: 1, height: 1, opacity: 0, pointerEvents: "none" }}
+            />
           </div>
         </FocusTrap>
 

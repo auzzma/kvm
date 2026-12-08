@@ -9,6 +9,18 @@ import { chars, resolveKeyboardLayoutKey } from "@/keyboardLayouts";
 import notifications from "@/notifications";
 import { eventMatchesShortcut } from "@/utils/shortcuts";
 
+// Module-level mutex so concurrent shortcut/paste events can never interleave
+// HID keystrokes (e.g. turning "123456" into "1122344566").
+let pasteInFlight = false;
+
+const PASTE_CAPTURE_TARGET_ID = "pasteCaptureTarget";
+const VIDEO_FOCUS_TRAP_ID = "videoFocusTrap";
+
+function isHiddenPasteCaptureElement(el: HTMLElement | null, pasteCaptureRef?: React.RefObject<HTMLTextAreaElement>) {
+  if (!el) return false;
+  return el.id === PASTE_CAPTURE_TARGET_ID || el === pasteCaptureRef?.current;
+}
+
 export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaElement>) => {
   const [send] = useJsonRpc();
   const wakeUsbOnInput = useWakeUsbOnInput();
@@ -75,6 +87,15 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
     ];
   }, [safeKeyboardLayout]);
 
+  const sendReport = useCallback((reportKeys: number[], modifier: number) => {
+    return new Promise<void>((resolve, reject) => {
+      send("keyboardReport", { keys: reportKeys, modifier }, params => {
+        if ("error" in params) return reject(params.error as unknown as Error);
+        resolve();
+      });
+    });
+  }, [send]);
+
   const sendTextViaHID = useCallback(async (t: string) => {
     for (const ch of t) {
       const mapping = chars[safeKeyboardLayout][ch];
@@ -91,25 +112,24 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
         modz.unshift(((accentKey.shift ? modifiers["ShiftLeft"] : 0) | (accentKey.altRight ? modifiers["AltRight"] : 0)));
       }
       for (const [index, kei] of keyz.entries()) {
-        await new Promise<void>((resolve, reject) => {
-          send("keyboardReport", { keys: [kei], modifier: modz[index] }, params => {
-            if ("error" in params) return reject(params.error as unknown as Error);
-            send("keyboardReport", { keys: [], modifier: 0 }, params => {
-              if ("error" in params) return reject(params.error as unknown as Error);
-              resolve();
-            });
-          });
-        });
+        await sendReport([kei], modz[index]);
+        await sendReport([], 0);
       }
     }
-  }, [send, safeKeyboardLayout]);
+  }, [sendReport, safeKeyboardLayout]);
 
   const sendTextToRemote = useCallback(async (txt: string) => {
     if (!txt) return;
+    if (pasteInFlight) {
+      log("blocked: paste already in flight");
+      return;
+    }
+
     const invalid = getInvalidCharacters(txt);
     if (invalid.length > 0) {
       notifications.error(`Invalid characters: ${invalid.join(", ")}`);
       log("invalid chars", invalid, { safeKeyboardLayout, normalizedKeyboardLayout, keyboardLayout });
+      restoreFocusTrapNow();
       return;
     }
 
@@ -138,6 +158,7 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
       return;
     }
 
+    pasteInFlight = true;
     try {
       await sendTextViaHID(txt);
       notifications.success(`Pasted: "${txt}"`);
@@ -146,6 +167,7 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
       notifications.error("Failed to paste text");
       log("send failed", err);
     } finally {
+      pasteInFlight = false;
       restoreFocusTrapNow();
     }
   }, [getInvalidCharacters, isReinitializingGadget, keyboardLayout, log, normalizedKeyboardLayout, restoreFocusTrapNow, safeKeyboardLayout, sendTextViaHID, wakeUsbOnInput]);
@@ -170,64 +192,104 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
       if (isReinitializingGadget) return;
 
       const activeElement = document.activeElement as HTMLElement | null;
-      const isEditable =
+      const isUserEditable =
         !!activeElement
+        && !isHiddenPasteCaptureElement(activeElement, pasteCaptureRef)
         && (activeElement.tagName === "INPUT"
           || activeElement.tagName === "TEXTAREA"
           || activeElement.isContentEditable);
-      if (isEditable) return;
+      if (isUserEditable) return;
 
-      void (async () => {
-        const didChangeTrap = ensureFocusTrapPaused();
-        if (didChangeTrap) {
-          await new Promise<void>(resolve => setTimeout(resolve, 0));
-        }
-        if (navigator.clipboard?.readText) {
+      if (e.repeat || pasteInFlight) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      const canReadClipboardApi =
+        window.isSecureContext && typeof navigator.clipboard?.readText === "function";
+
+      if (canReadClipboardApi) {
+        // Prevent the browser's native paste event synchronously so we never
+        // fire both navigator.clipboard.readText() and <textarea onPaste> at once.
+        e.preventDefault();
+        e.stopPropagation();
+        void (async () => {
           try {
             const txt = await navigator.clipboard.readText();
             log("clipboard.readText ok", { length: txt.length });
             if (txt) {
-              e.preventDefault();
               await sendTextToRemote(txt);
-              return;
             }
           } catch (err) {
             log("clipboard.readText failed", err);
+            notifications.error("Failed to read clipboard. Please allow clipboard permission or use the Clipboard panel.");
           }
-        }
+        })();
+        return;
+      }
 
-        const el = pasteCaptureRef?.current;
-        if (!el) {
-          log("pasteCaptureRef missing");
-          return;
-        }
-        el.value = "";
-        el.focus();
-        const activeAfterFocus = document.activeElement as HTMLElement | null;
-        if (activeAfterFocus !== el) {
-          setTimeout(() => {
-            el.focus();
-            log("fallback refocus pasteCaptureRef", { activeTagAfterRefocus: (document.activeElement as HTMLElement | null)?.tagName });
-          }, 0);
-        }
-      })();
+      // Non-secure HTTP fallback: keep the browser's native paste event alive,
+      // stop propagation so useKeyboardEvents does not forward Ctrl+V to the host,
+      // and focus the textarea inside FocusTrap synchronously so focus-trap does
+      // not yank focus away before the first paste event fires.
+      e.stopPropagation();
+      const target =
+        (document.getElementById(PASTE_CAPTURE_TARGET_ID) as HTMLTextAreaElement | null)
+        ?? pasteCaptureRef?.current;
+      if (!target) {
+        log("pasteCaptureTarget missing");
+        return;
+      }
+      if (target.id !== PASTE_CAPTURE_TARGET_ID) {
+        ensureFocusTrapPaused();
+      }
+      target.value = "";
+      target.focus();
+    };
+
+    const onDocumentPaste = (e: ClipboardEvent) => {
+      if (!pasteShortcutEnabled || isReinitializingGadget) return;
+      const canReadClipboardApi =
+        window.isSecureContext && typeof navigator.clipboard?.readText === "function";
+      if (canReadClipboardApi) return;
+
+      const target = (e.target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
+      const isUserEditable =
+        !!target
+        && !isHiddenPasteCaptureElement(target, pasteCaptureRef)
+        && (target.tagName === "INPUT"
+          || target.tagName === "TEXTAREA"
+          || target.isContentEditable);
+      if (isUserEditable) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      const txt = e.clipboardData?.getData("text") || "";
+      const captureTarget =
+        (document.getElementById(PASTE_CAPTURE_TARGET_ID) as HTMLTextAreaElement | null)
+        ?? pasteCaptureRef?.current;
+      if (captureTarget) {
+        captureTarget.value = "";
+      }
+      (document.getElementById(VIDEO_FOCUS_TRAP_ID) as HTMLElement | null)?.focus();
+
+      void sendTextToRemote(txt);
     };
 
     document.addEventListener("keydown", onKeyDownCapture, { capture: true });
+    document.addEventListener("paste", onDocumentPaste);
     return () => {
       document.removeEventListener("keydown", onKeyDownCapture, { capture: true });
+      document.removeEventListener("paste", onDocumentPaste);
     };
-  }, [ensureFocusTrapPaused, isReinitializingGadget, log, pasteShortcutEnabled, pasteShortcut, pasteCaptureRef, safeKeyboardLayout, sendTextToRemote]);
+  }, [ensureFocusTrapPaused, isReinitializingGadget, log, pasteShortcutEnabled, pasteShortcut, pasteCaptureRef, sendTextToRemote]);
 
-  const handleGlobalPaste = useCallback(async (e: React.ClipboardEvent<HTMLTextAreaElement> | ClipboardEvent) => {
-    if (!pasteShortcutEnabled) return;
-    e.preventDefault();
-    
-    const clipboardData = (e as React.ClipboardEvent).clipboardData || (e as ClipboardEvent).clipboardData;
-    const txt = clipboardData?.getData("text") || "";
-  
-    await sendTextToRemote(txt);
-  }, [log, pasteShortcutEnabled, safeKeyboardLayout, sendTextToRemote]);
+  // Native HTTP paste is captured once by onDocumentPaste above; keep this
+  // callback as a no-op so the fallback textarea never double-sends.
+  const handleGlobalPaste = useCallback((_e: React.ClipboardEvent<HTMLTextAreaElement> | ClipboardEvent) => {
+    void _e;
+  }, []);
 
   return {
     handleGlobalPaste,

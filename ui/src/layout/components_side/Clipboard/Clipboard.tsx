@@ -255,21 +255,6 @@ export default function Clipboard() {
                    onKeyUp={e => e.stopPropagation()}
                    onKeyDown={e => {
                      e.stopPropagation();
-                     if (pasteShortcutEnabled && eventMatchesShortcut(e.nativeEvent, pasteShortcut)) {
-                       e.preventDefault();
-                       readClipboardToBufferAndSend();
-                     }
-                   }}
-                   onPaste={e => {
-                     if (pasteShortcutEnabled) {
-                       e.preventDefault();
-                       const txt = e.clipboardData?.getData("text") || "";
-                       if (txt) {
-                         handleTextSend(txt);
-                       } else {
-                         readClipboardToBufferAndSend();
-                       }
-                     }
                    }}>
                 {!pasteShortcutEnabled && readyToRender && <TextAreaWithLabel
                   ref={TextAreaRef}
