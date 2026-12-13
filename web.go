@@ -8,18 +8,24 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"kvm/internal/auth"
 	"math"
+	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/netip"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kvm/internal/logging"
-
 	"kvm/internal/mcp"
+	kvmtls "kvm/internal/tls"
+	"kvm/internal/uploadlimit"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -152,7 +158,7 @@ func setupRouter() *gin.Engine {
 	// proxy's address instead of trusting everyone.
 	_ = r.SetTrustedProxies(nil)
 
-	r.Use(limitRequestBody(maxRequestBodyBytes))
+	r.Use(uploadLimit.Handler(maxRequestBodyBytes))
 	r.Use(gin_logger.SetLogger(
 		gin_logger.WithLogger(func(*gin.Context, zerolog.Logger) zerolog.Logger {
 			return *ginLogger
@@ -192,6 +198,10 @@ func setupRouter() *gin.Engine {
 
 	// We use this to determine if the device is setup
 	r.GET("/device/status", handleDeviceStatus)
+
+	// The interface language, dictionary included, for clients that have no
+	// session yet: the login page must be readable before it can authenticate.
+	r.GET("/ui-language", handleUILanguageBootstrap)
 
 	// We use this to provide the UI with the device configuration
 	//r.GET("/device/ui-config.js", handleDeviceUIConfig)
@@ -266,7 +276,7 @@ func setupRouter() *gin.Engine {
 
 		// Developer mode unlock: verifies the password and, when enrolled, the
 		// second factor before handing out a short lived ticket.
-		protected.POST("/auth/dev/unlock", handleDevUnlock)
+		protected.POST("/auth/dev/unlock", authn.HandleDevUnlock)
 
 		protected.POST("/auth/password-local", handleCreatePassword)
 		protected.PUT("/auth/password-local", handleUpdatePassword)
@@ -274,13 +284,24 @@ func setupRouter() *gin.Engine {
 		protected.POST("/storage/upload", handleUploadHttp)
 		// Both package install paths are behind the developer mode gate: each one
 		// ends with a package written to the system partitions.
-		protected.POST("/ota/upload", devModeRequiredMiddleware(), handleOTAUploadHttp)
-		protected.POST("/ota/upload-local-pkg", devModeRequiredMiddleware(), handleLocalPackageUploadHttp)
+		protected.POST("/ota/upload", devModeGate(), handleOTAUploadHttp)
+		protected.POST("/ota/upload-local-pkg", devModeGate(), handleLocalPackageUploadHttp)
 		protected.GET("/storage/download", handleDownloadHttp)
 		protected.GET("/storage/sd-download", handleSDDownloadHttp)
 		protected.POST("/api/rpc", handleRpcRequest)
 		protected.GET("/api/ice-servers", handleGetIceServers)
-		protected.GET("/terminal/ws", devModeRequiredMiddleware(), handleTerminalWS)
+
+		// UI language packs: uploaded JSON files that extend the interface
+		// language beyond the built-in en/zh dictionaries. Storage lives in
+		// /userdata/picokvm/language-packs, see language.go.
+		protected.GET("/language-packs", handleLanguagePackList)
+		protected.GET("/language-packs/:code", handleLanguagePackGet)
+		protected.POST("/language-packs", handleLanguagePackUpload)
+		protected.DELETE("/language-packs/:code", handleLanguagePackDelete)
+		// Persisting the choice is what makes a fresh browser open in the right
+		// language; the public read side is /ui-language above.
+		protected.POST("/ui-language", handleUILanguageSet)
+		protected.GET("/terminal/ws", devModeGate(), handleDevTerminalWS)
 		protected.GET("/serial/ws", handleSerialWS)
 		protected.GET("/video/stream", handleVideoStream)
 	}
@@ -297,7 +318,9 @@ func setupRouter() *gin.Engine {
 	return r
 }
 
-var currentSession *Session
+// Written by the signaling handlers and read from pion callbacks, gadget callbacks and
+// video/audio goroutines, so it is loaded through an atomic pointer rather than read bare.
+var currentSession atomic.Pointer[Session]
 
 var (
 	currentHTTPSessionID    string
@@ -316,7 +339,7 @@ func handleWebRTCSession(c *gin.Context) {
 		return
 	}
 
-	session, err := newSession(SessionConfig{authSession: cookieValue(c, "authToken")})
+	session, err := newSession(SessionConfig{authSession: auth.CookieValue(c, "authToken")})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err})
 		return
@@ -328,15 +351,14 @@ func handleWebRTCSession(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err})
 		return
 	}
-	if currentSession != nil {
-		writeJSONRPCEvent("otherSessionConnected", nil, currentSession)
-		peerConn := currentSession.peerConnection
+	if previous := currentSession.Swap(session); previous != nil {
+		writeJSONRPCEvent("otherSessionConnected", nil, previous)
+		peerConn := previous.peerConnection
 		go func() {
 			time.Sleep(1 * time.Second)
 			_ = peerConn.Close()
 		}()
 	}
-	currentSession = session
 	c.JSON(http.StatusOK, gin.H{"sd": sd})
 }
 
@@ -476,11 +498,56 @@ func handleLocalWebRTCSignal(c *gin.Context) {
 		return
 	}
 
-	err = handleWebRTCSignalWsMessages(wsCon, source, connectionID, cookieValue(c, "authToken"), &scopedLogger)
+	// The address the browser used to reach this device, taken from the Host header. When it is not one
+	// of the device's own addresses (for example a NAT address with a port forward), the WebRTC session
+	// advertises it, because that is the only address the browser can reach the media through.
+	externalIP := externalIPFromHost(c.Request.Host, ownIPAddrs())
+	if externalIP != "" {
+		scopedLogger.Info().Str("externalIP", externalIP).Msg("browser reached the device through a different address")
+	}
+	err = handleWebRTCSignalWsMessages(wsCon, source, connectionID, auth.CookieValue(c, "authToken"), externalIP, &scopedLogger)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+}
+
+// ownIPAddrs returns the IP addresses configured on the device's network interfaces.
+// It returns nil when the interfaces cannot be read.
+func ownIPAddrs() []netip.Addr {
+	ifaceAddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	addrs := make([]netip.Addr, 0, len(ifaceAddrs))
+	for _, ifaceAddr := range ifaceAddrs {
+		ipNet, ok := ifaceAddr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ipNet.IP); ok {
+			addrs = append(addrs, addr.Unmap())
+		}
+	}
+	return addrs
+}
+
+// externalIPFromHost returns the IPv4 address in host (a Host header, with or without a port)
+// when it is not one of the device's own addresses. A hostname, an IPv6 literal, one of the
+// device's own addresses, an unknown set of own addresses or an invalid header give "".
+//
+// A browser that opens the local web UI through a NAT address (for example a port forward on a
+// router) can only reach the KVM through that address, so it is passed on to the WebRTC session
+// and advertised there. Direct access (own address or hostname) is unchanged.
+func externalIPFromHost(host string, ownAddrs []netip.Addr) string {
+	if hostOnly, _, err := net.SplitHostPort(host); err == nil {
+		host = hostOnly
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is4() || len(ownAddrs) == 0 || slices.Contains(ownAddrs, addr) {
+		return ""
+	}
+	return addr.String()
 }
 
 func handleWebRTCSignalWsMessages(
@@ -488,6 +555,7 @@ func handleWebRTCSignalWsMessages(
 	source string,
 	connectionID string,
 	authSession string,
+	localExternalIP string,
 	scopedLogger *zerolog.Logger,
 ) error {
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -593,6 +661,13 @@ func handleWebRTCSignalWsMessages(
 				l.Info().Str("oidcGoogle", req.OidcGoogle).Msg("new session request with OIDC Google")
 			}
 
+			// The local UI does not send the ip field. When the browser reached the device through a
+			// different address, the session must advertise that address; it is derived from the Host
+			// header above, so a client-sent value is never used for local sessions.
+			if localExternalIP != "" {
+				req.IP = localExternalIP
+			}
+
 			metricConnectionSessionRequestCount.WithLabelValues(sourceType, source).Inc()
 			metricConnectionLastSessionRequestTimestamp.WithLabelValues(sourceType, source).SetToCurrentTime()
 			err = handleSessionRequest(runCtx, wsCon, req, source, authSession, &l)
@@ -617,45 +692,18 @@ func handleWebRTCSignalWsMessages(
 
 			l.Info().Str("data", fmt.Sprintf("%v", candidate)).Msg("unmarshalled incoming ICE candidate")
 
-			if currentSession == nil {
+			current := currentSession.Load()
+			if current == nil {
 				l.Warn().Msg("no current session, skipping incoming ICE candidate")
 				continue
 			}
 
 			l.Info().Str("data", fmt.Sprintf("%v", candidate)).Msg("adding incoming ICE candidate to current session")
-			if err = currentSession.peerConnection.AddICECandidate(candidate); err != nil {
+			if err = current.peerConnection.AddICECandidate(candidate); err != nil {
 				l.Warn().Str("error", err.Error()).Msg("failed to add incoming ICE candidate to our peer connection")
 			}
 		}
 	}
-}
-
-func checkAuthRateLimit(c *gin.Context) bool {
-	if allowed, wait := CheckRateLimit(c.ClientIP()); !allowed {
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error": fmt.Sprintf("Too many failed attempts. Please try again in %s", wait.Round(time.Second)),
-		})
-		return false
-	}
-	if allowed, wait := CheckGlobalRateLimit(); !allowed {
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error": fmt.Sprintf("Too many failed attempts on this device. Please try again in %s", wait.Round(time.Second)),
-		})
-		return false
-	}
-	return true
-}
-
-// Recheck the session inside the transaction: it may have been revoked since
-// protectedMiddleware ran. On success the caller must unlock configLock.
-func lockLocalAuthConfig(c *gin.Context) bool {
-	configLock.Lock()
-	if config.LocalAuthMode != "noPassword" && !validLocalSession(cookieValue(c, "authToken")) {
-		configLock.Unlock()
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
-		return false
-	}
-	return true
 }
 
 func handleLogin(c *gin.Context) {
@@ -674,14 +722,14 @@ func handleLogin(c *gin.Context) {
 	}
 
 	ip := c.ClientIP()
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
 	err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(req.Password))
 	if err != nil {
-		RecordFailure(ip)
-		RecordGlobalFailure()
+		authn.RecordFailure(ip)
+		authn.RecordGlobalFailure()
 		// record the address the connection actually came from, the headers are
 		// client-controlled metadata
 		logger.Warn().Str("ip", ip).Str("remoteAddr", c.Request.RemoteAddr).Msg("local login failed")
@@ -695,7 +743,7 @@ func handleLogin(c *gin.Context) {
 	// submitting the right password would reset them on every try and hand out an
 	// unlimited number of guesses at the second factor.
 	if config.TotpEnabled {
-		challenge, challengeErr := newTotpChallenge()
+		challenge, challengeErr := authn.NewTotpChallenge()
 		if challengeErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create login challenge"})
 			return
@@ -709,31 +757,31 @@ func handleLogin(c *gin.Context) {
 		return
 	}
 
-	RecordSuccess(ip)
-	RecordGlobalSuccess()
+	authn.RecordSuccess(ip)
+	authn.RecordGlobalSuccess()
 
-	token, err := newLocalSession()
+	token, err := authn.NewLocalSession()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create session"})
 		return
 	}
 
-	setAuthCookie(c, token)
+	auth.SetAuthCookie(c, token)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Login successful"})
 }
 
 func handleLogout(c *gin.Context) {
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
 
-	if _, ok := pendingTotpSecret(cookieValue(c, "authToken")); ok {
-		clearPendingTotpSecret()
+	if _, ok := authn.PendingTotpSecret(auth.CookieValue(c, "authToken")); ok {
+		authn.ClearPendingTotpSecret()
 	}
-	dropLocalSession(cookieValue(c, "authToken"))
-	clearAuthCookie(c)
+	authn.DropLocalSession(auth.CookieValue(c, "authToken"))
+	auth.ClearAuthCookie(c)
 	c.JSON(http.StatusOK, gin.H{"message": "Logout successful"})
 }
 
@@ -766,26 +814,26 @@ func handleTotpLogin(c *gin.Context) {
 	}
 
 	ip := c.ClientIP()
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
 	// The challenge lives in memory only, so it is gone after a restart and no
 	// half-finished login survives one.
-	if !validTotpChallenge(req.Challenge) {
+	if !authn.ValidTotpChallenge(req.Challenge) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Login attempt expired, please sign in again"})
 		return
 	}
 
-	backup := snapshotLocalAuth()
+	backup := authn.SnapshotLocalAuth()
 	verified := false
 	if req.RecoveryCode != "" {
-		remaining, err := consumeRecoveryCode(config.TotpRecoveryCodes, req.RecoveryCode)
+		remaining, err := authn.ConsumeRecoveryCode(config.TotpRecoveryCodes, req.RecoveryCode)
 		if err == nil {
 			verified = true
 			config.TotpRecoveryCodes = remaining
 		}
-	} else if step, ok := verifyTOTP(config.TotpSecret, req.Code, config.TotpLastStep, time.Now()); ok {
+	} else if step, ok := authn.VerifyTOTP(config.TotpSecret, req.Code, config.TotpLastStep, time.Now()); ok {
 		verified = true
 		// Persist the step that was just consumed. Without it the same code
 		// would stay valid for the rest of its window and could be replayed.
@@ -793,14 +841,14 @@ func handleTotpLogin(c *gin.Context) {
 	}
 
 	if !verified {
-		RecordFailure(ip)
-		RecordGlobalFailure()
+		authn.RecordFailure(ip)
+		authn.RecordGlobalFailure()
 		logger.Warn().Str("ip", ip).Str("remoteAddr", c.Request.RemoteAddr).Msg("local login: invalid two-factor code")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid code"})
 		return
 	}
 	if err := saveConfigLocked(); err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		logger.Error().Err(err).Msg("failed to persist consumed second factor")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
@@ -809,26 +857,26 @@ func handleTotpLogin(c *gin.Context) {
 		logger.Warn().Str("ip", ip).Int("remaining", len(config.TotpRecoveryCodes)).Msg("local login: recovery code used")
 	}
 
-	RecordSuccess(ip)
-	RecordGlobalSuccess()
+	authn.RecordSuccess(ip)
+	authn.RecordGlobalSuccess()
 	// Single use: a challenge that already produced a session must not produce a
 	// second one. A typo keeps the challenge alive, the budgets above still
 	// bound how often it may be tried.
-	dropTotpChallenge(req.Challenge)
+	authn.DropTotpChallenge(req.Challenge)
 
-	token, err := newLocalSession()
+	token, err := authn.NewLocalSession()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create session"})
 		return
 	}
 
-	setAuthCookie(c, token)
+	auth.SetAuthCookie(c, token)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Login successful"})
 }
 
 func handleTotpStatus(c *gin.Context) {
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -850,7 +898,7 @@ func handleTotpSetup(c *gin.Context) {
 		return
 	}
 
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -863,7 +911,7 @@ func handleTotpSetup(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Two-factor authentication is already enabled"})
 		return
 	}
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
@@ -871,23 +919,23 @@ func handleTotpSetup(c *gin.Context) {
 	// screen from silently binding a new phone.
 	ip := c.ClientIP()
 	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(req.Password)); err != nil {
-		RecordFailure(ip)
-		RecordGlobalFailure()
+		authn.RecordFailure(ip)
+		authn.RecordGlobalFailure()
 		logger.Warn().Str("ip", ip).Msg("totp setup rejected: invalid password")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid password"})
 		return
 	}
-	secret, err := generateTOTPSecret()
+	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to generate totp secret")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate secret"})
 		return
 	}
 
-	setPendingTotpSecret(secret, cookieValue(c, "authToken"))
+	authn.SetPendingTotpSecret(secret, auth.CookieValue(c, "authToken"))
 
 	c.JSON(http.StatusOK, TotpSetupResponse{
-		OtpauthURL: totpProvisioningURI(secret, GetDeviceID()),
+		OtpauthURL: auth.TotpProvisioningURI(secret, hwBox.DeviceID()),
 		Secret:     secret,
 		DeviceTime: time.Now().Format(time.RFC3339),
 	})
@@ -903,7 +951,7 @@ func handleTotpActivate(c *gin.Context) {
 		return
 	}
 
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -916,11 +964,11 @@ func handleTotpActivate(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "Two-factor authentication is already enabled"})
 		return
 	}
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
-	secret, ok := pendingTotpSecret(cookieValue(c, "authToken"))
+	secret, ok := authn.PendingTotpSecret(auth.CookieValue(c, "authToken"))
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No two-factor enrollment in progress"})
 		return
@@ -929,37 +977,37 @@ func handleTotpActivate(c *gin.Context) {
 	ip := c.ClientIP()
 	// lastAccepted is 0 here: the code proves the secret arrived, it is not a
 	// login, so the replay guard does not apply yet.
-	step, valid := verifyTOTP(secret, req.Code, 0, time.Now())
+	step, valid := authn.VerifyTOTP(secret, req.Code, 0, time.Now())
 	if !valid {
-		RecordFailure(ip)
-		RecordGlobalFailure()
+		authn.RecordFailure(ip)
+		authn.RecordGlobalFailure()
 		logger.Warn().Str("ip", ip).Msg("totp activation rejected: invalid code")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid code"})
 		return
 	}
 
-	codes, hashes, err := generateRecoveryCodes()
+	codes, hashes, err := auth.GenerateRecoveryCodes()
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to generate recovery codes")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate recovery codes"})
 		return
 	}
 
-	backup := snapshotLocalAuth()
+	backup := authn.SnapshotLocalAuth()
 	config.TotpEnabled = true
 	config.TotpSecret = secret
 	config.TotpLastStep = step
 	config.TotpRecoveryCodes = hashes
 	if err := saveConfigLocked(); err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		logger.Error().Err(err).Msg("failed to persist totp enrollment")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
 	}
 
-	clearPendingTotpSecret()
-	RecordSuccess(ip)
-	RecordGlobalSuccess()
+	authn.ClearPendingTotpSecret()
+	authn.RecordSuccess(ip)
+	authn.RecordGlobalSuccess()
 	logger.Info().Msg("two-factor authentication enabled")
 
 	c.JSON(http.StatusOK, TotpActivateResponse{RecoveryCodes: codes})
@@ -975,7 +1023,7 @@ func handleTotpDisable(c *gin.Context) {
 		return
 	}
 
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -984,7 +1032,7 @@ func handleTotpDisable(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Two-factor authentication is not enabled"})
 		return
 	}
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
@@ -992,26 +1040,26 @@ func handleTotpDisable(c *gin.Context) {
 	// lastAccepted is 0 so the code from the login that just happened still
 	// works here; the request is already behind a logged-in session.
 	if !verifySecondFactor(req.Code, req.RecoveryCode) {
-		RecordFailure(ip)
-		RecordGlobalFailure()
+		authn.RecordFailure(ip)
+		authn.RecordGlobalFailure()
 		logger.Warn().Str("ip", ip).Msg("totp disable rejected: invalid code")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid code"})
 		return
 	}
 
-	backup := snapshotLocalAuth()
-	clearTotpConfigLocked()
+	backup := authn.SnapshotLocalAuth()
+	authn.ClearTotpConfigLocked()
 	if err := saveConfigLocked(); err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		logger.Error().Err(err).Msg("failed to persist totp removal")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
 	}
 
-	dropAllTotpChallenges()
-	clearPendingTotpSecret()
-	RecordSuccess(ip)
-	RecordGlobalSuccess()
+	authn.DropAllTotpChallenges()
+	authn.ClearPendingTotpSecret()
+	authn.RecordSuccess(ip)
+	authn.RecordGlobalSuccess()
 	logger.Info().Msg("two-factor authentication disabled")
 
 	c.JSON(http.StatusOK, gin.H{"message": "Two-factor authentication disabled"})
@@ -1027,11 +1075,11 @@ func verifySecondFactor(code, recoveryCode string) bool {
 		return false
 	}
 	if recoveryCode != "" {
-		_, err := consumeRecoveryCode(config.TotpRecoveryCodes, recoveryCode)
+		_, err := authn.ConsumeRecoveryCode(config.TotpRecoveryCodes, recoveryCode)
 		return err == nil
 	}
 
-	_, ok := verifyTOTP(config.TotpSecret, code, 0, time.Now())
+	_, ok := authn.VerifyTOTP(config.TotpSecret, code, 0, time.Now())
 	return ok
 }
 
@@ -1052,7 +1100,7 @@ func devModeOnlyMiddleware() gin.HandlerFunc {
 		}
 
 		configLock.Lock()
-		allowed := config.LocalAuthMode == "noPassword" || validLocalSession(cookieValue(c, "authToken"))
+		allowed := config.LocalAuthMode == "noPassword" || authn.ValidLocalSession(auth.CookieValue(c, "authToken"))
 		configLock.Unlock()
 		if !allowed {
 			c.AbortWithStatus(http.StatusNotFound)
@@ -1085,7 +1133,7 @@ func clampProfileSeconds(handler http.HandlerFunc, maxSeconds int) gin.HandlerFu
 func protectedMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		configLock.Lock()
-		allowed := config.LocalAuthMode == "noPassword" || validLocalSession(cookieValue(c, "authToken"))
+		allowed := config.LocalAuthMode == "noPassword" || authn.ValidLocalSession(auth.CookieValue(c, "authToken"))
 		configLock.Unlock()
 		if !allowed {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
@@ -1143,18 +1191,18 @@ func checkBasicAuth(c *gin.Context) bool {
 		sendErrorJsonThenAbort(c, http.StatusUnauthorized, "Basic auth is required")
 		return false
 	}
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		c.Abort()
 		return false
 	}
 	ip := c.ClientIP()
 	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(password)); err != nil {
-		RecordFailure(ip)
-		RecordGlobalFailure()
+		authn.RecordFailure(ip)
+		authn.RecordGlobalFailure()
 		sendErrorJsonThenAbort(c, http.StatusUnauthorized, "Invalid password")
 		return false
 	}
-	RecordSuccess(ip)
+	authn.RecordSuccess(ip)
 	return true
 }
 
@@ -1180,7 +1228,7 @@ func handleDevice(c *gin.Context) {
 
 	response := LocalDevice{
 		AuthMode:     &config.LocalAuthMode,
-		DeviceID:     GetDeviceID(),
+		DeviceID:     hwBox.DeviceID(),
 		LoopbackOnly: config.LocalLoopbackOnly,
 		TotpEnabled:  config.TotpEnabled,
 	}
@@ -1192,7 +1240,6 @@ const maxUiPreferencesPayloadBytes = 16 * 1024
 
 var allowedUiPreferenceKeys = map[string]struct{}{
 	"theme":                         {},
-	"language":                      {},
 	"fullscreenMode":                {},
 	"controlWithoutHdmi":            {},
 	"barsPinned":                    {},
@@ -1339,7 +1386,7 @@ func handleCreatePassword(c *gin.Context) {
 		return
 	}
 
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -1363,26 +1410,26 @@ func handleCreatePassword(c *gin.Context) {
 		return
 	}
 
-	backup := snapshotLocalAuth()
+	backup := authn.SnapshotLocalAuth()
 	config.HashedPassword = string(hashedPassword)
 	config.LocalAuthToken = ""
 	config.LocalAuthMode = "password"
-	clearTotpConfigLocked()
+	authn.ClearTotpConfigLocked()
 	if err := saveConfigLocked(); err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
 	}
-	dropAllLocalSessions()
-	dropAllTotpChallenges()
-	clearPendingTotpSecret()
+	authn.DropAllLocalSessions()
+	authn.DropAllTotpChallenges()
+	authn.ClearPendingTotpSecret()
 
-	token, err := newLocalSession()
+	token, err := authn.NewLocalSession()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create session"})
 		return
 	}
-	setAuthCookie(c, token)
+	auth.SetAuthCookie(c, token)
 
 	c.JSON(http.StatusCreated, gin.H{"message": "Password set successfully"})
 }
@@ -1394,7 +1441,7 @@ func handleUpdatePassword(c *gin.Context) {
 		return
 	}
 
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -1410,13 +1457,13 @@ func handleUpdatePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
 		return
 	}
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(req.OldPassword)); err != nil {
-		RecordFailure(c.ClientIP())
-		RecordGlobalFailure()
+		authn.RecordFailure(c.ClientIP())
+		authn.RecordGlobalFailure()
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect old password"})
 		return
 	}
@@ -1427,31 +1474,31 @@ func handleUpdatePassword(c *gin.Context) {
 		return
 	}
 
-	backup := snapshotLocalAuth()
+	backup := authn.SnapshotLocalAuth()
 	config.HashedPassword = string(hashedPassword)
 	config.LocalAuthToken = ""
 	if err := saveConfigLocked(); err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
 	}
 
 	// rotating the password must log out every session opened with the old one
-	dropAllLocalSessions()
-	dropAllTotpChallenges()
-	clearPendingTotpSecret()
+	authn.DropAllLocalSessions()
+	authn.DropAllTotpChallenges()
+	authn.ClearPendingTotpSecret()
 	// A password-only management request must not reset the second-factor budget.
 	if !config.TotpEnabled {
-		RecordSuccess(c.ClientIP())
-		RecordGlobalSuccess()
+		authn.RecordSuccess(c.ClientIP())
+		authn.RecordGlobalSuccess()
 	}
 
-	token, err := newLocalSession()
+	token, err := authn.NewLocalSession()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create session"})
 		return
 	}
-	setAuthCookie(c, token)
+	auth.SetAuthCookie(c, token)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Password updated successfully"})
 }
@@ -1463,7 +1510,7 @@ func handleDeletePassword(c *gin.Context) {
 		return
 	}
 
-	if !lockLocalAuthConfig(c) {
+	if !authn.LockLocalAuthConfig(c) {
 		return
 	}
 	defer configLock.Unlock()
@@ -1477,13 +1524,13 @@ func handleDeletePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Password mode is not enabled"})
 		return
 	}
-	if !checkAuthRateLimit(c) {
+	if !authn.CheckAuthRateLimit(c) {
 		return
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(config.HashedPassword), []byte(req.Password)); err != nil {
-		RecordFailure(c.ClientIP())
-		RecordGlobalFailure()
+		authn.RecordFailure(c.ClientIP())
+		authn.RecordGlobalFailure()
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect password"})
 		return
 	}
@@ -1492,31 +1539,31 @@ func handleDeletePassword(c *gin.Context) {
 	// is part of this request. Otherwise the password alone would be enough to
 	// drop the factor that exists to stop exactly that.
 	if config.TotpEnabled && !verifySecondFactor(req.Code, req.RecoveryCode) {
-		RecordFailure(c.ClientIP())
-		RecordGlobalFailure()
+		authn.RecordFailure(c.ClientIP())
+		authn.RecordGlobalFailure()
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid code"})
 		return
 	}
 
 	// Disable password
-	backup := snapshotLocalAuth()
+	backup := authn.SnapshotLocalAuth()
 	config.HashedPassword = ""
 	config.LocalAuthToken = ""
 	config.LocalAuthMode = "noPassword"
 	// The second factor cannot guard a login that no longer asks for a password.
-	clearTotpConfigLocked()
+	authn.ClearTotpConfigLocked()
 	if err := saveConfigLocked(); err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save configuration"})
 		return
 	}
 
-	dropAllLocalSessions()
-	dropAllTotpChallenges()
-	clearPendingTotpSecret()
-	RecordSuccess(c.ClientIP())
-	RecordGlobalSuccess()
-	clearAuthCookie(c)
+	authn.DropAllLocalSessions()
+	authn.DropAllTotpChallenges()
+	authn.ClearPendingTotpSecret()
+	authn.RecordSuccess(c.ClientIP())
+	authn.RecordGlobalSuccess()
+	auth.ClearAuthCookie(c)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Password disabled successfully"})
 }
@@ -1584,28 +1631,28 @@ func handleSetup(c *gin.Context) {
 		passwordHash = string(hashedPassword)
 	}
 
-	backup := snapshotLocalAuth()
+	backup := authn.SnapshotLocalAuth()
 	config.LocalAuthMode = req.LocalAuthMode
 	config.HashedPassword = passwordHash
 	config.LocalAuthToken = ""
-	clearTotpConfigLocked()
+	authn.ClearTotpConfigLocked()
 	err := saveConfigLocked()
 	if err != nil {
-		backup.restore()
+		authn.RestoreLocalAuth(backup)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save config"})
 		return
 	}
-	dropAllLocalSessions()
-	dropAllTotpChallenges()
-	clearPendingTotpSecret()
+	authn.DropAllLocalSessions()
+	authn.DropAllTotpChallenges()
+	authn.ClearPendingTotpSecret()
 
 	if config.LocalAuthMode == "password" {
-		token, tokenErr := newLocalSession()
+		token, tokenErr := authn.NewLocalSession()
 		if tokenErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create session"})
 			return
 		}
-		setAuthCookie(c, token)
+		auth.SetAuthCookie(c, token)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Device setup completed successfully"})
@@ -1614,7 +1661,7 @@ func handleSetup(c *gin.Context) {
 func handleRpcRequest(c *gin.Context) {
 	var req JSONRPCRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		if isBodyTooLarge(err) {
+		if uploadlimit.IsBodyTooLarge(err) {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
 			return
 		}
@@ -1739,7 +1786,7 @@ func handleRpcRequest(c *gin.Context) {
 		return
 	}
 
-	response, _ := DispatchRPCRequest(req, cookieValue(c, "authToken"))
+	response, _ := DispatchRPCRequest(req, auth.CookieValue(c, "authToken"))
 
 	if isJSONRPCNotification(req) {
 		c.Status(http.StatusNoContent)
@@ -1851,9 +1898,9 @@ func handleSessionRequest(
 		_ = wsjson.Write(context.Background(), c, gin.H{"error": err})
 		return err
 	}
-	if currentSession != nil {
-		writeJSONRPCEvent("otherSessionConnected", nil, currentSession)
-		peerConn := currentSession.peerConnection
+	if previous := currentSession.Swap(session); previous != nil {
+		writeJSONRPCEvent("otherSessionConnected", nil, previous)
+		peerConn := previous.peerConnection
 		go func() {
 			time.Sleep(1 * time.Second)
 			_ = peerConn.Close()
@@ -1862,7 +1909,6 @@ func handleSessionRequest(
 
 	logger.Info().Interface("session", session).Msg("new session accepted")
 	logger.Trace().Interface("session", session).Msg("new session accepted")
-	currentSession = session
 	_ = wsjson.Write(context.Background(), c, gin.H{"type": "answer", "data": sd})
 	return nil
 }
@@ -1886,98 +1932,82 @@ const maxUploadBytes = 512 << 20
 // reserving the whole of a very large card.
 const maxStorageUploadBytes = 64 << 30
 
-// storageUploadRoute serves two media: the eMMC share folder and the SD card. Its
-// body cap is therefore resolved per request from the medium the pending upload
-// was opened on, instead of from the route.
-const storageUploadRoute = "/storage/upload"
+// uploadLimit bounds every request body the HTTP layer reads. The storage upload
+// cap is resolved per request from the medium the pending upload targets, so the
+// limiter asks the pending upload table for it instead of owning one.
+var uploadLimit = uploadlimit.New(uploadlimit.Options{
+	UploadCap:  maxUploadBytes,
+	StorageCap: maxStorageUploadBytes,
+	DefaultDir: imagesFolder,
+	Routes: map[string]int64{
+		"/ota/upload":           maxUploadBytes,
+		"/ota/upload-local-pkg": maxUploadBytes,
+	},
+	Pending:     pendingUploadLimitInfo,
+	Release:     releasePendingUpload,
+	Capacity:    uploadCapacity,
+	FormatBytes: formatByteCount,
+})
 
-// uploadRoutes stream their bodies to disk and therefore get the upload cap
-// instead of the JSON one. Keyed by gin's route pattern.
-var uploadRoutes = map[string]int64{
-	"/ota/upload":           maxUploadBytes,
-	"/ota/upload-local-pkg": maxUploadBytes,
-}
-
-// storageUploadLimit returns the body cap for a storage upload. The medium is
-// read from the pending upload the start RPC registered, so an eMMC share folder
-// upload is limited by /userdata and an SD card upload by the card. An unknown
-// uploadId falls back to the generic upload cap; the handler rejects such a body
-// anyway.
-func storageUploadLimit(uploadId string) int64 {
-	info, ok := pendingUploadInfoByID(uploadId)
+// pendingUploadLimitInfo adapts the pending upload table to the limiter's view.
+func pendingUploadLimitInfo(uploadID string) (uploadlimit.PendingInfo, bool) {
+	info, ok := pendingUploadInfoByID(uploadID)
 	if !ok {
-		return maxUploadBytes
+		return uploadlimit.PendingInfo{}, false
 	}
-	capacity, err := uploadCapacity(info.Dir, uploadId, info.AllowLowSpace)
-	if err != nil {
-		return maxUploadBytes
-	}
-	if capacity > maxStorageUploadBytes {
-		capacity = maxStorageUploadBytes
-	}
-	// The body carries only the bytes still missing, so a client that names a size
-	// smaller than the medium's free space cannot stream the difference.
-	if remaining := info.Size - info.AlreadyUploadedBytes; remaining > 0 && remaining < capacity {
-		capacity = remaining
-	}
-	return capacity
+	return uploadlimit.PendingInfo{
+		Dir:                  info.Dir,
+		Size:                 info.Size,
+		AlreadyUploadedBytes: info.AlreadyUploadedBytes,
+		AllowLowSpace:        info.AllowLowSpace,
+	}, true
 }
 
-// storageUploadRejectedMessage explains a refused storage upload. Free space on
-// the target medium is the only reason the limiter turns one away before the
-// handler runs, so the message names that medium and what is left on it.
-func storageUploadRejectedMessage(uploadId string) string {
-	dir := imagesFolder
-	allowLowSpace := false
-	if info, ok := pendingUploadInfoByID(uploadId); ok {
-		dir = info.Dir
-		allowLowSpace = info.AllowLowSpace
-	}
-	capacity, err := uploadCapacity(dir, uploadId, allowLowSpace)
-	if err != nil {
-		return "not enough free space on " + dir
-	}
-	return fmt.Sprintf("not enough free space on %s: %s available", dir, formatByteCount(capacity))
-}
+// web_tls
 
-// limitRequestBody rejects oversized requests and hard-caps the reader so a
-// body sent without Content-Length (chunked) is bounded as well.
-func limitRequestBody(defaultLimit int64) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		limit := defaultLimit
-		storageUpload := false
-		if routeLimit, ok := uploadRoutes[c.FullPath()]; ok {
-			limit = routeLimit
-		} else if c.FullPath() == storageUploadRoute {
-			storageUpload = true
-			limit = storageUploadLimit(c.Query("uploadId"))
-		}
+const (
+	tlsStorePath                     = "/userdata/picokvm/tls"
+	webSecureListen                  = ":443"
+	webSecureSelfSignedDefaultDomain = "kvm.local"
+	webSecureSelfSignedCAName        = "KVM Self-Signed CA"
+	webSecureSelfSignedOrganization  = "KVM"
+	webSecureSelfSignedOU            = "KVM Self-Signed"
+	webSecureCustomCertificateName   = "user-defined"
+)
 
-		if c.Request.ContentLength > limit {
-			if storageUpload {
-				uploadId := c.Query("uploadId")
-				// The start RPC has already opened the .incomplete file. Releasing the
-				// entry here keeps the descriptor from leaking; the partial file stays on
-				// disk so the client can resume it. Build the message first, it needs the
-				// entry to resolve the medium.
-				message := storageUploadRejectedMessage(uploadId)
-				releasePendingUpload(uploadId)
-				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": message})
-				return
-			}
-			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
-			return
-		}
-		if c.Request.Body != nil {
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
-		}
-		c.Next()
-	}
-}
+// TLSState is the wire form of the TLS configuration; the manager owns it.
+type TLSState = kvmtls.State
 
-// isBodyTooLarge reports whether a bind error was caused by the body limit
-// rather than by malformed input, so the client gets 413 instead of 400.
-func isBodyTooLarge(err error) bool {
-	var maxErr *http.MaxBytesError
-	return errors.As(err, &maxErr)
+// tlsManager owns the certificate store, the certificate choice and the HTTPS
+// listener. What stays here is the mapping onto this host's config, the time
+// sync state and the gin router, none of which the manager can know.
+var tlsManager = kvmtls.NewManager(&kvmtls.ManagerOptions{
+	Logger: websecureLogger,
+
+	GetMode:    func() string { return config.TLSMode },
+	SetMode:    func(mode string) { config.TLSMode = mode },
+	SaveConfig: SaveConfig,
+	// A self signed certificate that starts before the current time is rejected by
+	// every browser, so the mode is refused until the clock has been synced.
+	ClockReady: func() bool { return !isTimeSyncNeeded() && timeSync.IsSyncSuccess() },
+
+	StorePath:          tlsStorePath,
+	Listen:             webSecureListen,
+	CustomCertName:     webSecureCustomCertificateName,
+	Domain:             webSecureSelfSignedDefaultDomain,
+	Organization:       webSecureSelfSignedOrganization,
+	OrganizationalUnit: webSecureSelfSignedOU,
+	CAName:             webSecureSelfSignedCAName,
+})
+
+// getTLSState reports the mode and the custom certificate the UI displays.
+func getTLSState() TLSState { return tlsManager.State() }
+
+// setTLSState applies a mode coming from the UI.
+func setTLSState(s TLSState) error { return tlsManager.SetState(s) }
+
+// RunWebSecureServer serves HTTPS for as long as the process lives, starting and
+// stopping the listener as the TLS mode changes.
+func RunWebSecureServer() {
+	tlsManager.Run(func() http.Handler { return setupRouter() })
 }

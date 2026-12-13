@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { useJsonRpc } from "@/hooks/useJsonRpc";
 import { useSettingsStore, useHidStore, useUiStore } from "@/hooks/stores";
@@ -8,6 +8,7 @@ import { keys, modifiers } from "@/keyboardMappings";
 import { chars, resolveKeyboardLayoutKey } from "@/keyboardLayouts";
 import notifications from "@/notifications";
 import { eventMatchesShortcut } from "@/utils/shortcuts";
+import { formFactorCharOverrides } from "@/keyboardFormFactor";
 
 // Module-level mutex so concurrent shortcut/paste events can never interleave
 // HID keystrokes (e.g. turning "123456" into "1122344566").
@@ -42,6 +43,20 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
 
   const normalizedKeyboardLayout = resolveKeyboardLayoutKey(keyboardLayout);
   const safeKeyboardLayout = normalizedKeyboardLayout ?? "en_US";
+
+  const keyboardFormFactor = useSettingsStore(state => state.keyboardFormFactor);
+
+  // Characters belong to the layout, but a few of them are spelled by the board:
+  // an Apple JIS board has no Windows yen key, so the structure re-points the
+  // three characters that key inserts. Empty for every other form factor, which
+  // leaves the layout map untouched.
+  const layoutChars = useMemo(
+    () => ({
+      ...chars[safeKeyboardLayout],
+      ...formFactorCharOverrides(keyboardFormFactor),
+    }),
+    [safeKeyboardLayout, keyboardFormFactor],
+  );
 
   const restoreFocusTrapNow = useCallback(() => {
     if (focusTrapRestoreTimerRef.current !== null) {
@@ -82,10 +97,10 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
     return [
       ...new Set(
         // @ts-expect-error Intl.Segmenter is not fully typed in all envs
-        [...new Intl.Segmenter().segment(txt)].map(x => x.segment).filter(ch => !chars[safeKeyboardLayout]?.[ch]),
+        [...new Intl.Segmenter().segment(txt)].map(x => x.segment).filter(ch => !layoutChars?.[ch]),
       ),
     ];
-  }, [safeKeyboardLayout]);
+  }, [layoutChars]);
 
   const sendReport = useCallback((reportKeys: number[], modifier: number) => {
     return new Promise<void>((resolve, reject) => {
@@ -98,7 +113,7 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
 
   const sendTextViaHID = useCallback(async (t: string) => {
     for (const ch of t) {
-      const mapping = chars[safeKeyboardLayout][ch];
+      const mapping = layoutChars[ch];
       if (!mapping || !mapping.key) continue;
       const { key, shift, altRight, deadKey, accentKey } = mapping;
       const keyz = [keys[key]];
@@ -116,7 +131,7 @@ export const usePasteHandler = (pasteCaptureRef?: React.RefObject<HTMLTextAreaEl
         await sendReport([], 0);
       }
     }
-  }, [sendReport, safeKeyboardLayout]);
+  }, [sendReport, layoutChars]);
 
   const sendTextToRemote = useCallback(async (txt: string) => {
     if (!txt) return;

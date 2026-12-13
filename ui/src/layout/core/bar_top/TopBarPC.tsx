@@ -88,6 +88,8 @@ export default function TopBarPC({
                 anchor="bottom start"
                 transition
                 className={cx(
+                  // Above the video overlay layer (z-20), otherwise the connecting or
+                  // error overlay paints over the panel and swallows its clicks.
                   "z-40 flex origin-top flex-col overflow-visible!",
                   "flex origin-top flex-col transition duration-300 ease-out data-closed:-translate-y-8 data-closed:opacity-0", // translate value adjusted
                   "w-[800px]",

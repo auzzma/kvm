@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"kvm/internal/jiggler"
 	"kvm/internal/mcp"
 	"kvm/internal/usbgadget"
 )
@@ -136,11 +137,11 @@ func onHidDeviceMissing(device string, err error) {
 		Err(err).
 		Msg("HID device missing, sending notification to client")
 
-	if currentSession != nil {
+	if session := currentSession.Load(); session != nil {
 		writeJSONRPCEvent("hidDeviceMissing", map[string]interface{}{
 			"device": device,
 			"error":  err.Error(),
-		}, currentSession)
+		}, session)
 	}
 
 	switch decideAutoReinit() {
@@ -189,16 +190,16 @@ func initUsbGadget() {
 	)
 
 	gadget.SetOnKeyboardStateChange(func(state usbgadget.KeyboardState) {
-		if currentSession != nil {
-			writeJSONRPCEvent("keyboardLedState", state, currentSession)
+		if session := currentSession.Load(); session != nil {
+			writeJSONRPCEvent("keyboardLedState", state, session)
 		}
 	})
 
 	// Device-truth keyboard state: the client highlights keys from this, not from
 	// what it believes it sent, so left/right modifiers stay distinct.
 	gadget.SetOnKeysDownChange(func(state usbgadget.KeysDownState) {
-		if currentSession != nil {
-			currentSession.enqueueKeysDownState(state)
+		if session := currentSession.Load(); session != nil {
+			session.enqueueKeysDownState(state)
 		}
 	})
 
@@ -610,11 +611,12 @@ func rpcGetUSBState() (state string) {
 func triggerUSBStateUpdate() {
 	state := getUSBStateCached()
 	go func() {
-		if currentSession == nil {
+		session := currentSession.Load()
+		if session == nil {
 			usbLogger.Info().Msg("No active RPC session, skipping update state update")
 			return
 		}
-		writeJSONRPCEvent("usbState", state, currentSession)
+		writeJSONRPCEvent("usbState", state, session)
 	}()
 }
 
@@ -851,15 +853,15 @@ func rpcReinitializeUsbGadget() error {
 
 	// Reapply callbacks
 	gadget.SetOnKeyboardStateChange(func(state usbgadget.KeyboardState) {
-		if currentSession != nil {
-			writeJSONRPCEvent("keyboardLedState", state, currentSession)
+		if session := currentSession.Load(); session != nil {
+			writeJSONRPCEvent("keyboardLedState", state, session)
 		}
 	})
 	// The keys-down callback lives on the gadget instance, so a recreated gadget
 	// must carry it over or the client stops receiving device-truth key state.
 	gadget.SetOnKeysDownChange(func(state usbgadget.KeysDownState) {
-		if currentSession != nil {
-			currentSession.enqueueKeysDownState(state)
+		if session := currentSession.Load(); session != nil {
+			session.enqueueKeysDownState(state)
 		}
 	})
 	gadget.SetOnHidDeviceMissing(onHidDeviceMissing)
@@ -887,4 +889,35 @@ func rpcReinitializeUsbGadget() error {
 	usbLogger.Info().Msg("USB gadget reinitialized successfully")
 	usbLogger.Info().Msgf("USB state after reinit: %s", usbFingerprintText())
 	return nil
+}
+
+// jiggler
+
+// inputJiggler keeps the remote host awake while the device is enabled for it, but
+// only when nobody is operating the device: the activity clock is the one the gadget
+// resets on every HID report it actually sends, so a local operator and a remote MCP
+// client both count as activity. The nudge goes through the same RPC call a client
+// would use, which also refreshes that clock and keeps the pointer from being
+// reported as inactive right after a jiggle.
+var inputJiggler = jiggler.New(&jiggler.Options{
+	Move: func(x, y int) error { return rpcAbsMouseReport(x, y, 0) },
+	LastInput: func() time.Time {
+		return gadget.GetLastUserInputTime()
+	},
+	Logger: logger,
+})
+
+// initJiggler starts the background nudge loop.
+func initJiggler() {
+	inputJiggler.Start()
+}
+
+// rpcSetJigglerState toggles the nudge loop.
+func rpcSetJigglerState(enabled bool) {
+	inputJiggler.SetEnabled(enabled)
+}
+
+// rpcGetJigglerState reports whether the nudge loop is allowed to run.
+func rpcGetJigglerState() bool {
+	return inputJiggler.Enabled()
 }

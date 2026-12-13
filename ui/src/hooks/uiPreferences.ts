@@ -15,7 +15,6 @@ export type UiPreferencesStorageMode = "browser" | "device";
 
 export interface UiPreferencesData {
   theme: "light" | "dark";
-  language: string;
   fullscreenMode: FullscreenMode;
   controlWithoutHdmi: boolean;
   barsPinned: boolean;
@@ -59,7 +58,6 @@ interface UiPreferencesStoreState {
 
 export const DEFAULT_UI_PREFERENCES: UiPreferencesData = {
   theme: "light",
-  language: "en",
   fullscreenMode: "page",
   controlWithoutHdmi: false,
   barsPinned: false,
@@ -163,7 +161,6 @@ export function collectCurrentUiPreferences(): UiPreferencesData {
 
   return {
     theme: readTheme(),
-    language: settings.language === "zh" ? "zh" : "en",
     fullscreenMode: settings.fullscreenMode === "video" ? "video" : "page",
     controlWithoutHdmi: Boolean(settings.controlWithoutHdmi),
     barsPinned: Boolean(ui.barsPinned),
@@ -200,9 +197,6 @@ function applyUiPreferences(raw: Partial<Record<keyof UiPreferencesData, unknown
     const settingsPatch: Partial<ReturnType<typeof useSettingsStore.getState>> = {};
     const uiPatch: Partial<ReturnType<typeof useUiStore.getState>> = {};
 
-    if (raw.language === "en" || raw.language === "zh") {
-      settingsPatch.language = raw.language;
-    }
     if (raw.fullscreenMode === "page" || raw.fullscreenMode === "video") {
       settingsPatch.fullscreenMode = raw.fullscreenMode;
     }

@@ -515,6 +515,13 @@ interface SettingsState {
   isolateBrowserShortcuts: boolean;
   setIsolateBrowserShortcuts: (enabled: boolean) => void;
 
+  // AltGr arrives as the AltGraph modifier on an ABNT2 board, and the browsers that
+  // report ctrlKey/altKey as false next to it drop the ControlLeft+AltRight pair,
+  // which turns AltGr+] into a plain "]. Opt-in, because the workaround is unverified
+  // outside pt-BR and must stay out of the path every other keyboard runs.
+  altGrWorkaround: boolean;
+  setAltGrWorkaround: (enabled: boolean) => void;
+
   overrideCtrlV: boolean;
   setOverrideCtrlV: (enabled: boolean) => void;
   pasteShortcutEnabled: boolean;
@@ -619,6 +626,8 @@ export const useSettingsStore = create(
       setSwapCommandControl: enabled => set({ swapCommandControl: enabled }),
       isolateBrowserShortcuts: true,
       setIsolateBrowserShortcuts: enabled => set({ isolateBrowserShortcuts: enabled }),
+      altGrWorkaround: false,
+      setAltGrWorkaround: enabled => set({ altGrWorkaround: enabled }),
 
       overrideCtrlV: false,
       setOverrideCtrlV: enabled => set({ overrideCtrlV: enabled }),
@@ -658,6 +667,14 @@ export const useSettingsStore = create(
         // profile next to the other view preferences.
         merged.touchGestureEnabled = merged.touchGestureEnabled !== false;
         merged.controlWithoutHdmi = merged.controlWithoutHdmi === true;
+        // ja-JP-mac used to be a language layout, which could not express the
+        // Apple JIS key set. The board is now the JIS_MAC form factor, so a
+        // profile that still selects the old layout would fall back to en-US and
+        // lose the yen and IME keys.
+        if (/^ja[-_]jp[-_]mac$/i.test(String(merged.keyboardLayout ?? ""))) {
+          merged.keyboardLayout = "ja_JP";
+          merged.keyboardFormFactor = "JIS_MAC";
+        }
         return merged;
       },
     },

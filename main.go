@@ -2,24 +2,88 @@ package kvm
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"kvm/internal/auth"
+	"kvm/internal/firewall"
+	"kvm/internal/hw"
+	"kvm/internal/logging"
+	"kvm/internal/mcp"
+	"kvm/internal/terminal"
+	"kvm/internal/webrtcudp"
+
 	"github.com/Masterminds/semver/v3"
 	"github.com/gwatts/rootcerts"
-	"kvm/internal/mcp"
+	"github.com/prometheus/client_golang/prometheus"
+	versioncollector "github.com/prometheus/client_golang/prometheus/collectors/version"
+	"github.com/prometheus/common/version"
 )
 
 var appCtx context.Context
 
+// Daemon-wide singletons. Package initialisation orders them by dependency: the
+// loggers and the config lock are leaves, the terminal reads the developer-mode
+// marker, and the authenticator owns the session table every other component
+// validates against.
+
+// devTerminal is the developer-mode shell terminal. The developer-mode gate is
+// host state, so the terminal asks the daemon for it on every call.
+var devTerminal = terminal.NewShell(&terminal.ShellOptions{
+	DevModeEnabled: devModeEnabled,
+	Logger:         terminalLogger,
+})
+
+// authn is the local authentication state: the session table, the TOTP
+// challenges, the failure counters and the developer-mode tickets. It is a
+// daemon-wide singleton because a session minted on one endpoint has to be
+// accepted on every other one.
+var authn = newAuthenticator()
+
+// serialPort is the console serial line. The line mode and the persisted
+// connect intent are filled in from the config by loadSerialSettingsFromConfig
+// before Start runs.
+var serialPort = terminal.NewSerialPort(&terminal.SerialOptions{
+	Logger: serialLogger,
+})
+
+// hwBox is the board this program runs on. The persisted IO and LED state is
+// applied once the config has been loaded, before the rest of main runs.
+var hwBox = hw.New(&hw.Options{
+	AppCtx:         func() context.Context { return appCtx },
+	Logger:         logger,
+	WatchdogLogger: watchdogLogger,
+})
+
+// newAuthenticator builds the singleton. A bad wiring is a programming mistake,
+// not a runtime condition, so it fails loudly at startup.
+func newAuthenticator() *auth.Authenticator {
+	a, err := auth.New(&auth.Options{
+		Logger:     authLogger,
+		Config:     authConfigStore{},
+		ConfigLock: configLock,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return a
+}
+
 func Main() {
 	SyncConfigSD(true)
-	LoadConfig()
+	if err := LoadConfig(); err != nil {
+		logger.Error().Err(err).Msg("failed to load configuration")
+		os.Exit(1)
+	}
+	// Capture the validated values before starting any network services. Raw
+	// config edits are saved immediately but only the next startup uses them.
+	udpPorts := config.webRTCUDPPorts()
 	cleanupStaleLocalPackageOnStartup()
-	disableDevModeOnStartup()
+	clearDevModeOnStartup()
 
 	if config.APIKey == "" {
 		key, err := generateAPIKey()
@@ -56,7 +120,7 @@ func Main() {
 		Interface("app_version", appVersionLocal).
 		Msg("starting KVM")
 
-	go runWatchdog()
+	go hwBox.StartWatchdog()
 	go confirmCurrentSystem() //A/B system
 	if isNewEnoughSystem {
 		go setForceHpd()
@@ -78,7 +142,7 @@ func Main() {
 		os.Exit(1)
 	}
 
-	if err := ApplyFirewallConfig(config.Firewall); err != nil {
+	if err := firewall.ApplyFirewallConfig(config.Firewall); err != nil {
 		logger.Warn().Err(err).Msg("failed to apply firewall config")
 	}
 
@@ -174,13 +238,35 @@ func Main() {
 		initAutoMountImage()
 	}
 	// initialize GPIO
-	initGPIO()
+	hwBox.Init(hw.Settings{
+		IO0:           config.IO0Status,
+		IO1:           config.IO1Status,
+		LEDGreenMode:  config.LEDGreenMode,
+		LEDYellowMode: config.LEDYellowMode,
+	})
 
 	// initialize display
 	initDisplay()
 
 	// Initialize VPN
 	initVPN()
+
+	// Bind against the interfaces after network setup, but before HTTP(S) can
+	// accept WebRTC offers.
+	transport, transportErr := startWebRTCUDPTransport(context.Background(), udpPorts)
+	if transportErr != nil {
+		logger.Error().Err(transportErr).Msg("failed to initialize WebRTC UDP transport")
+		os.Exit(1)
+	}
+	webRTCUDPTransport = transport
+	defer func() {
+		if err := transport.Close(); err != nil {
+			logger.Warn().Err(err).Msg("failed to close shared WebRTC UDP listener")
+		}
+	}()
+	logger.Info().Str("mode", string(udpPorts.Mode())).
+		Uint16("port_min", udpPorts.Min).Uint16("port_max", udpPorts.Max).
+		Msg("WebRTC UDP transport configured")
 
 	go RunWebServer()
 
@@ -196,23 +282,40 @@ func Main() {
 	go RunWebSecureServer()
 	// Web secure server is started only if TLS mode is enabled
 	if config.TLSMode != "" {
-		startWebSecureServer()
+		tlsManager.Start()
 	}
 
-	initSerialPort()
+	serialPort.Start()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	<-sigs
 	logger.Info().Msg("KVM Shutting Down")
-	//if fuseServer != nil {
-	//	err := setMassStorageImage(" ")
-	//	if err != nil {
-	//		logger.Infof("Failed to unmount mass storage image: %v", err)
-	//	}
-	//	err = fuseServer.Unmount()
-	//	if err != nil {
-	//		logger.Infof("Failed to unmount fuse: %v", err)
-	//	}
+}
 
-	// os.Exit(0)
+func startWebRTCUDPTransport(ctx context.Context, ports webrtcudp.Ports) (*webrtcudp.Transport, error) {
+	// DHCP can be asynchronous. Only retry when Pion found no usable
+	// addresses; a port conflict is reported immediately, without fallback.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		transport, err := webrtcudp.New(ports, logging.GetPionDefaultLoggerFactory())
+		if !errors.Is(err, webrtcudp.ErrNoListenAddresses) {
+			return transport, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-ticker.C:
+		}
+	}
+}
+
+// prometheus
+
+func initPrometheus() {
+	// A Prometheus metrics endpoint.
+	version.Version = builtAppVersion
+	prometheus.MustRegister(versioncollector.NewCollector("kvm"))
 }
