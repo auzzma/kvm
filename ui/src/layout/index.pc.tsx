@@ -53,6 +53,7 @@ import Desktop from "@/layout/core/desktop/index";
 import {  dark_bg_style_fun } from "@/layout/theme_color";
 import SidebarContainer from "@/layout/core/bar_side";
 import { BarsHotZones, useBarsAutoHide } from "@/layout/core/bar_autohide";
+import { FloatingRecordingIndicator } from "@components/MediaCaptureControls";
 import { useTheme } from "@/layout/contexts/ThemeContext";
 
 
@@ -1130,6 +1131,7 @@ export default function PCHome() {
           revealBars={revealBars}
           scheduleHideBars={scheduleHideBars}
         />
+        <FloatingRecordingIndicator visible={!barsVisible} />
         <div className={`grid h-full grid-rows-(--grid-headerBody) select-none ${dark_bg_style_fun(isDark)}`}>
           <div
             onMouseEnter={showBars}

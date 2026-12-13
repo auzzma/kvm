@@ -3,6 +3,7 @@ import { useReactAt } from "i18n-auto-extractor/react";
 import { BsPin, BsPinFill } from "react-icons/bs";
 
 import { useUiStore } from "@/hooks/stores";
+import { useMediaCaptureStore } from "@/hooks/mediaCapture";
 import { dark_font_style, text_primary_color } from "@/layout/theme_color";
 
 /** Default linger time before the unpinned bars slide back out (ms). */
@@ -30,7 +31,8 @@ function useBarsPanelOpen() {
   const sidebarView = useUiStore(state => state.sidebarView);
   const topBarView = useUiStore(state => state.topBarView);
   const terminalType = useUiStore(state => state.terminalType);
-  return sidebarView !== null || topBarView !== null || terminalType !== "none";
+  const isRecordModalOpen = useMediaCaptureStore(state => state.isRecordModalOpen);
+  return sidebarView !== null || topBarView !== null || terminalType !== "none" || isRecordModalOpen;
 }
 
 /**
@@ -70,7 +72,8 @@ export function useBarsAutoHide() {
       state.barsPinned ||
       state.sidebarView !== null ||
       state.topBarView !== null ||
-      state.terminalType !== "none"
+      state.terminalType !== "none" ||
+      useMediaCaptureStore.getState().isRecordModalOpen
     )
       return;
 

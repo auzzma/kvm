@@ -51,6 +51,7 @@ import { DEVICE_API } from "@/ui.config";
 import BarTop from "@/layout/core/bar_top/index";
 import BottomBar from "@/layout/core/bar_bottom/index";
 import { BarsHiddenHandle, useBarsAutoHide } from "@/layout/core/bar_autohide";
+import { FloatingRecordingIndicator } from "@components/MediaCaptureControls";
 import { LocalVersionInfo } from "@/layout/components_setting/version/VersionContent";
 import Desktop from "@/layout/core/desktop/index";
 import { dark_bg_style_fun } from "@/layout/theme_color";
@@ -1127,6 +1128,7 @@ useEffect(() => {
             notification shade, and the bottom one fires during the fullscreen
             swipe gesture. The bars are revealed by the handle below instead. */}
         <BarsHiddenHandle visible={!barsVisible} revealBars={revealBars} />
+        <FloatingRecordingIndicator visible={!barsVisible} />
         <div className={`grid h-full grid-rows-(--grid-headerBody) select-none ${dark_bg_style_fun(isDark)}`}>
 
           <div

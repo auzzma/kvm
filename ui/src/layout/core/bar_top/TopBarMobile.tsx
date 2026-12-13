@@ -12,6 +12,7 @@ import LogoLuckfox from "@assets/logo-luckfox.png";
 import { useHidStore, useUiStore } from "@/hooks/stores";
 import MacroTopBar from "@/layout/components_side/Macros/MacroTopBar";
 import { BarsPinButton } from "@/layout/core/bar_autohide";
+import { MediaCaptureControls } from "@components/MediaCaptureControls";
 import {
   button_primary_color,
   dark_bd_style,
@@ -155,6 +156,7 @@ export default function MobileTopBar({ requestFullscreen }: { requestFullscreen:
           <div className="min-w-0 flex-1">
             <MacroTopBar />
           </div>
+          <MediaCaptureControls compact />
           <ToolsToggleButton />
           <BarsPinButton fontSize={14} />
         </div>

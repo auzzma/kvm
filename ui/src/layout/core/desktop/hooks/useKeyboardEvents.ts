@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from "react";
 
 import  useKeyboard  from "@/hooks/useKeyboard";
+import { useMediaCaptureStore } from "@/hooks/mediaCapture";
 import { useHidStore, useSettingsStore, useUiStore } from "@/hooks/stores";
 import { keys, modifiers } from "@/keyboardMappings";
 import { eventMatchesShortcut } from "@/utils/shortcuts";
@@ -112,7 +113,7 @@ export const useKeyboardEvents = (
   }, []);
 
   const keyDownHandler = useCallback(async (e: KeyboardEvent) => {
-    if (isOcrMode) return;
+    if (isOcrMode || useMediaCaptureStore.getState().isRecordModalOpen) return;
     if (pasteShortcutEnabled && eventMatchesShortcut(e, pasteShortcut)) {
       return;
     }
@@ -160,7 +161,7 @@ export const useKeyboardEvents = (
   }, [handleModifierKeys, sendKeyboardEvent, isKeyboardLedManagedByHost, setIsNumLockActive, setIsCapsLockActive, setIsScrollLockActive, pasteShortcutEnabled, pasteShortcut, pasteCaptureRef, isReinitializingGadget, isOcrMode, appleImeKeys, isolateBrowserShortcuts]);
 
   const keyUpHandler = useCallback((e: KeyboardEvent) => {
-    if (isOcrMode) return;
+    if (isOcrMode || useMediaCaptureStore.getState().isRecordModalOpen) return;
     if (isReinitializingGadget) return;
     // The release is cancelled for the same reason as the press: a key that acts on
     // this browser on the way up leaves the host with a latched modifier.

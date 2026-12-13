@@ -20,6 +20,7 @@ import { useJsonRpc } from "@/hooks/useJsonRpc";
 import LogoLuckfox from "@assets/logo-luckfox.png";
 import MacroTopBar from "@/layout/components_side/Macros/MacroTopBar";
 import { BarsPinButton } from "@/layout/core/bar_autohide";
+import { MediaCaptureControls } from "@components/MediaCaptureControls";
 import { dark_bg2_style } from "@/layout/theme_color";
 import { useTheme } from "@/layout/contexts/ThemeContext";
 
@@ -161,15 +162,20 @@ export default function TopBarPC({
               </AntdButton>
             </div>
             {/*  text={$at("Fullscreen")}*/}
-            <div className="hidden items-center gap-x-2 lg:flex">
+            <div className="flex items-center gap-x-1">
+              <div className="hidden items-center gap-x-1 lg:flex">
+                <div className="h-4 w-px bg-slate-300 dark:bg-slate-600" />
+                <AntdButton
+                  type={"text"}
+                  className={"!rounded-none"}
+                  icon={<LuMaximize/>}
+                  title={$at("Fullscreen")}
+                  onClick={() => requestFullscreen()}
+                >
+                </AntdButton>
+              </div>
               <div className="h-4 w-px bg-slate-300 dark:bg-slate-600" />
-              <AntdButton
-                type={"text"}
-                className={"!rounded-none"}
-                icon={<LuMaximize/>}
-                onClick={() => requestFullscreen()}
-              >
-              </AntdButton>
+              <MediaCaptureControls />
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-1 gap-y-2">

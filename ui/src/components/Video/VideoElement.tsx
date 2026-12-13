@@ -32,6 +32,7 @@ export const VideoElement = forwardRef<HTMLVideoElement, VideoElementProps>(
 
     return (
       <video
+        id="kvm-video-stream"
         ref={ref}
         autoPlay={true}
         controls={false}

@@ -909,5 +909,22 @@
   "cdee7f9090": "The KVM terminal runs a shell on this device. Turn on Developer Mode in Settings > Advanced to use it.",
   "d593c1065f": "Keyboard and mouse without HDMI",
   "d74045ae28": "Show a black No signal screen and keep keyboard and mouse controls available.",
-  "521c36a31c": "On"
+  "521c36a31c": "On",
+  "3afbd9828e": "Screenshot",
+  "6a0d9eaee3": "Record",
+  "1821508298": "Stop Recording",
+  "616441e888": "Start Recording",
+  "2cd16f86e8": "Record audio",
+  "3246294b22": "Screenshot saved",
+  "aca540e912": "Recording saved",
+  "0e67f27e2a": "No active video signal",
+  "2ba07e734e": "Failed to capture screenshot",
+  "68dd026314": "Video recording is not supported by this browser",
+  "84dc0305d0": "Video recording in HTTP mode is not supported by this browser",
+  "d7ef01087f": "Failed to start recording",
+  "793b0c3892": "Audio is not available in Force HTTP mode",
+  "bd1ac69ac3": "Device audio is disabled. Enable audio mode in Hardware settings to record sound.",
+  "fb57f7165d": "No active audio stream available",
+  "843e4aebd4": "The video will be downloaded automatically when recording stops.",
+  "cb355f31b3": "Click to stop recording"
 }
