@@ -6,6 +6,7 @@ import api from "@/api";
 import { DEVICE_API } from "@/ui.config";
 import { DeviceStatus } from "@routes/login_page/index";
 import PCHome from "@/layout/index.pc";
+import { loadUiPreferencesFromDevice, useUiPreferencesAutoSync } from "@/hooks/uiPreferences";
 
 const deviceLoader = async () => {
   const res = await api
@@ -18,6 +19,7 @@ const deviceLoader = async () => {
   if (deviceRes.status === 401) return redirect("/login-local");
   if (deviceRes.ok) {
     const device = (await deviceRes.json()) as LocalDevice;
+    await loadUiPreferencesFromDevice();
     return { authMode: device.authMode, totpEnabled: Boolean(device.totpEnabled) };
   }
 
@@ -28,6 +30,7 @@ const loader = async (_args: LoaderFunctionArgs) => {
   return deviceLoader();
 };
 export default function Home() {
+  useUiPreferencesAutoSync();
 
   if (isMobile) {
     return <MobileHome />;

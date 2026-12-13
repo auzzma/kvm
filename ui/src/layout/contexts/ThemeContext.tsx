@@ -4,6 +4,7 @@ import { theme, ConfigProvider } from 'antd';
 import type { ThemeConfig } from 'antd';
 
 import { primary_color, primary_dark_color } from "@/layout/theme_color";
+import { THEME_APPLY_EVENT, THEME_USER_CHANGE_EVENT } from "@/hooks/uiPreferences";
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -16,9 +17,15 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+  const [themeMode, setThemeModeState] = useState<ThemeMode>(() => {
     return (localStorage.getItem('theme') as ThemeMode) || 'light';
   });
+
+  const setThemeMode = (mode: ThemeMode) => {
+    localStorage.setItem('theme', mode);
+    setThemeModeState(mode);
+    window.dispatchEvent(new Event(THEME_USER_CHANGE_EVENT));
+  };
 
   const isDark = themeMode === 'dark';
 
@@ -145,7 +152,20 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [isDark]);
 
   useEffect(() => {
+    const handleApplyTheme = (event: Event) => {
+      const next = (event as CustomEvent<ThemeMode>).detail;
+      if (next === 'light' || next === 'dark') {
+        setThemeModeState(next);
+      }
+    };
+    window.addEventListener(THEME_APPLY_EVENT, handleApplyTheme);
+    return () => window.removeEventListener(THEME_APPLY_EVENT, handleApplyTheme);
+  }, []);
+
+  useEffect(() => {
     localStorage.setItem('theme', themeMode);
+    document.documentElement.classList.remove('light', 'dark');
+    document.documentElement.classList.add(themeMode);
     document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
   }, [themeMode, isDark]);
 

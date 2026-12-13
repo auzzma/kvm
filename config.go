@@ -175,6 +175,17 @@ type Config struct {
 	TotpSecret        string   `json:"totp_secret"`
 	TotpLastStep      int64    `json:"totp_last_step"`
 	TotpRecoveryCodes []string `json:"totp_recovery_codes"`
+
+	// UiPreferences optionally stores browser UI/control preferences on the KVM
+	// device so switching browsers or changing the device IP preserves user
+	// habits. Transport overrides like forceHttp are intentionally excluded.
+	UiPreferences *UiPreferencesConfig `json:"ui_preferences,omitempty"`
+}
+
+// UiPreferencesConfig stores optional device-synced browser UI preferences.
+type UiPreferencesConfig struct {
+	Enabled bool                   `json:"enabled"`
+	Data    map[string]interface{} `json:"data,omitempty"`
 }
 
 // MobileVirtualMouseConfig is the persisted virtual mouse overlay layout.

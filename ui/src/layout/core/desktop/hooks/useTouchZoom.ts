@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { accumulateScroll, clampWheelNotches } from "@/utils/touchScroll";
+import { VIEW_STATE_RESET_EVENT } from "@/hooks/uiPreferences";
 
 export type TouchScrollHandler = (wheelY: number, wheelX: number) => void;
 
@@ -322,6 +323,18 @@ export const useTouchZoom = (
     setMobileTx(0);
     setMobileTy(0);
   };
+
+  useEffect(() => {
+    const handleReset = () => {
+      initialPinchDistance.current = null;
+      lastPanPoint.current = null;
+      setMobileScale(1);
+      setMobileTx(0);
+      setMobileTy(0);
+    };
+    window.addEventListener(VIEW_STATE_RESET_EVENT, handleReset);
+    return () => window.removeEventListener(VIEW_STATE_RESET_EVENT, handleReset);
+  }, []);
 
   // Turning the toggle off only stops the view from capturing two fingers; it
   // must not undo what the user already zoomed to.

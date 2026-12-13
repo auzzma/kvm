@@ -926,5 +926,19 @@
   "bd1ac69ac3": "Device audio is disabled. Enable audio mode in Hardware settings to record sound.",
   "fb57f7165d": "No active audio stream available",
   "843e4aebd4": "The video will be downloaded automatically when recording stops.",
-  "cb355f31b3": "Click to stop recording"
+  "cb355f31b3": "Click to stop recording",
+  "27c16698c2": "Preferences Storage",
+  "1fad4fa01a": "Choose whether interface and control preferences are saved locally in this browser or synced to the KVM system. Force HTTP connection always stays per-browser.",
+  "3fbaf45517": "Browser Local",
+  "2277fe37e0": "KVM System",
+  "7e7722b4a7": "Preferences saved to KVM system",
+  "663eb0af70": "Switched to browser local storage",
+  "fb440ce9de": "Failed to update preferences storage",
+  "475e8f7d51": "Reset UI Preferences",
+  "8c65c6b8e9": "Reset browser and KVM-saved interface preferences (including temporary zoom and stats panel state) to defaults. Network, password, USB, and macro settings are not affected.",
+  "6795975d2a": "Reset to Defaults",
+  "3dfe5972b1": "Reset UI Preferences?",
+  "4dd9ca597b": "This will clear custom UI preferences stored in both this browser and the KVM system, and restore them to initial defaults. Device network, password, USB, and macro settings will not be changed.",
+  "4d429d76fb": "UI preferences have been reset to defaults",
+  "b1c09c4e5c": "Failed to reset UI preferences"
 }

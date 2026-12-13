@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/pprof"
 	"path/filepath"
@@ -250,6 +251,9 @@ func setupRouter() *gin.Engine {
 		protected.POST("/webrtc/session", handleWebRTCSession)
 		protected.GET("/webrtc/signaling/client", handleLocalWebRTCSignal)
 		protected.GET("/device", handleDevice)
+		protected.GET("/device/ui-preferences", handleGetUiPreferences)
+		protected.POST("/device/ui-preferences", handleSetUiPreferences)
+		protected.DELETE("/device/ui-preferences", handleResetUiPreferences)
 		protected.POST("/auth/logout", handleLogout)
 
 		// Two-factor enrollment and management. Every one of these lives behind
@@ -1182,6 +1186,150 @@ func handleDevice(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, response)
+}
+
+const maxUiPreferencesPayloadBytes = 16 * 1024
+
+var allowedUiPreferenceKeys = map[string]struct{}{
+	"theme":                         {},
+	"language":                      {},
+	"fullscreenMode":                {},
+	"controlWithoutHdmi":            {},
+	"barsPinned":                    {},
+	"mobileToolsHidden":             {},
+	"isCursorHidden":                {},
+	"mouseMode":                     {},
+	"mouseSensitivity":              {},
+	"scrollThrottling":              {},
+	"invertScroll":                  {},
+	"keyboardLedSync":               {},
+	"showPressedKeys":               {},
+	"swapCommandControl":            {},
+	"isolateBrowserShortcuts":       {},
+	"actionBarCtrlAltDel":           {},
+	"overrideCtrlV":                 {},
+	"pasteShortcutEnabled":          {},
+	"pasteShortcut":                 {},
+	"ocrShortcutEnabled":            {},
+	"ocrShortcut":                   {},
+	"allowTapToOpenVirtualKeyboard": {},
+	"touchGestureEnabled":           {},
+	"videoSaturation":               {},
+	"videoBrightness":               {},
+	"videoContrast":                 {},
+	"audioVolume":                   {},
+	"audioMuted":                    {},
+	"debugMode":                     {},
+}
+
+func sanitizeUiPreferences(raw map[string]interface{}) map[string]interface{} {
+	clean := make(map[string]interface{})
+	for k, v := range raw {
+		if _, ok := allowedUiPreferenceKeys[k]; !ok {
+			continue
+		}
+		switch val := v.(type) {
+		case bool:
+			clean[k] = val
+		case float64:
+			if !math.IsNaN(val) && !math.IsInf(val, 0) {
+				clean[k] = val
+			}
+		case string:
+			if len(val) <= 128 {
+				clean[k] = val
+			}
+		}
+	}
+	return clean
+}
+
+type UiPreferencesRequest struct {
+	Enabled bool                   `json:"enabled"`
+	Data    map[string]interface{} `json:"data"`
+}
+
+func handleGetUiPreferences(c *gin.Context) {
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	if config == nil || config.UiPreferences == nil {
+		c.JSON(http.StatusOK, UiPreferencesConfig{
+			Enabled: false,
+			Data:    map[string]interface{}{},
+		})
+		return
+	}
+
+	data := sanitizeUiPreferences(config.UiPreferences.Data)
+	c.JSON(http.StatusOK, UiPreferencesConfig{
+		Enabled: config.UiPreferences.Enabled,
+		Data:    data,
+	})
+}
+
+func handleSetUiPreferences(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxUiPreferencesPayloadBytes)
+	var req UiPreferencesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid UI preferences payload"})
+		return
+	}
+
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	if config == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Configuration not loaded"})
+		return
+	}
+
+	if req.Enabled {
+		clean := sanitizeUiPreferences(req.Data)
+		config.UiPreferences = &UiPreferencesConfig{
+			Enabled: true,
+			Data:    clean,
+		}
+	} else {
+		config.UiPreferences = &UiPreferencesConfig{
+			Enabled: false,
+		}
+	}
+
+	if err := saveConfigLocked(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save UI preferences"})
+		return
+	}
+
+	respData := map[string]interface{}{}
+	if config.UiPreferences.Data != nil {
+		respData = config.UiPreferences.Data
+	}
+	c.JSON(http.StatusOK, UiPreferencesConfig{
+		Enabled: config.UiPreferences.Enabled,
+		Data:    respData,
+	})
+}
+
+func handleResetUiPreferences(c *gin.Context) {
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	if config == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Configuration not loaded"})
+		return
+	}
+
+	config.UiPreferences = nil
+	if err := saveConfigLocked(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to reset UI preferences"})
+		return
+	}
+
+	c.JSON(http.StatusOK, UiPreferencesConfig{
+		Enabled: false,
+		Data:    map[string]interface{}{},
+	})
 }
 
 func handleCreatePassword(c *gin.Context) {

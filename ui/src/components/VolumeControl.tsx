@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { LuVolume2, LuVolumeX } from "react-icons/lu";
+import { AUDIO_PREF_APPLY_EVENT, AUDIO_PREF_USER_CHANGE_EVENT } from "@/hooks/uiPreferences";
 import clsx from "clsx";
 import { Slider } from "antd";
 import { createStyles } from 'antd-style';
@@ -140,6 +141,21 @@ const VolumeControl: React.FC<VolumeControlProps> = ({
           setMuted(true);
         });
     }
+
+    const handleApplyAudioPref = (event: Event) => {
+      const detail = (event as CustomEvent<{ volume: number; muted: boolean }>).detail;
+      if (!detail) return;
+      const nextVolume = Number.isFinite(detail.volume) ? Math.max(0, Math.min(1, detail.volume)) : 1;
+      const nextMuted = Boolean(detail.muted);
+      setVolume(nextVolume);
+      setMuted(nextMuted);
+      if (audio) {
+        audio.volume = nextVolume;
+        audio.muted = nextMuted;
+      }
+    };
+    window.addEventListener(AUDIO_PREF_APPLY_EVENT, handleApplyAudioPref);
+    return () => window.removeEventListener(AUDIO_PREF_APPLY_EVENT, handleApplyAudioPref);
   }, []);
 
   const handlePlay = () => {
@@ -150,6 +166,8 @@ const VolumeControl: React.FC<VolumeControlProps> = ({
       console.warn("Failed to play:", err);
     });
     setMuted(false);
+    localStorage.setItem("audioMuted", "false");
+    window.dispatchEvent(new Event(AUDIO_PREF_USER_CHANGE_EVENT));
   };
 
   const handleVolumeChange = (newVolume: number) => {
@@ -162,6 +180,7 @@ const VolumeControl: React.FC<VolumeControlProps> = ({
     }
     localStorage.setItem("audioVolume", String(newVolume));
     localStorage.setItem("audioMuted", String(newVolume === 0));
+    window.dispatchEvent(new Event(AUDIO_PREF_USER_CHANGE_EVENT));
   };
 
   const iconClass = iconVariants({ theme, size });
