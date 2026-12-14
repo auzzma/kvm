@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef } from "react";
-import { Button as AntdButton, Checkbox, Modal as AntdModal } from "antd";
+import { Button as AntdButton, Checkbox, Modal as AntdModal, Select } from "antd";
 import { LuCamera, LuVideo } from "react-icons/lu";
 import { useReactAt } from "i18n-auto-extractor/react";
 
@@ -9,6 +9,7 @@ import {
   captureVideoScreenshot,
   formatRecordDuration,
   getAudioAvailability,
+  type RecordVideoBitrate,
   startVideoRecording,
   stopVideoRecording,
   useMediaCaptureStore,
@@ -40,8 +41,10 @@ export function MediaCaptureControls({ compact = false }: { compact?: boolean })
   const elapsedSeconds = useMediaCaptureStore(state => state.elapsedSeconds);
   const isRecordModalOpen = useMediaCaptureStore(state => state.isRecordModalOpen);
   const includeAudioPreference = useMediaCaptureStore(state => state.includeAudioPreference);
+  const videoBitrate = useMediaCaptureStore(state => state.videoBitrate);
   const setRecordModalOpen = useMediaCaptureStore(state => state.setRecordModalOpen);
   const setIncludeAudioPreference = useMediaCaptureStore(state => state.setIncludeAudioPreference);
+  const setVideoBitrate = useMediaCaptureStore(state => state.setVideoBitrate);
 
   const setDisableFocusTrap = useUiStore(state => state.setDisableVideoFocusTrap);
   const forceHttp = useSettingsStore(state => state.forceHttp);
@@ -144,6 +147,7 @@ export function MediaCaptureControls({ compact = false }: { compact?: boolean })
     closeRecordModal();
     const result = startVideoRecording({
       includeAudio,
+      videoBitsPerSecond: videoBitrate,
       onSaved: () => notifications.success($at("Recording saved")),
     });
     if (!result.ok) {
@@ -152,6 +156,7 @@ export function MediaCaptureControls({ compact = false }: { compact?: boolean })
   }, [
     audioAvailability.available,
     includeAudioPreference,
+    videoBitrate,
     closeRecordModal,
     $at,
     reportCaptureError,
@@ -163,7 +168,7 @@ export function MediaCaptureControls({ compact = false }: { compact?: boolean })
       case "forceHttp":
         return $at("Audio is not available in Force HTTP mode");
       case "audioDisabled":
-        return $at("Device audio is disabled. Enable audio mode in Hardware settings to record sound.");
+        return $at("Device audio is disabled. Enable UAC (USB Audio Card) in the bottom bar USB menu to record sound.");
       case "noAudioTrack":
         return $at("No active audio stream available");
       default:
@@ -254,6 +259,22 @@ export function MediaCaptureControls({ compact = false }: { compact?: boolean })
           <p className="m-0 text-sm text-slate-600 dark:text-slate-300">
             {$at("The video will be downloaded automatically when recording stops.")}
           </p>
+          <div className="space-y-1.5">
+            <div className="text-sm font-medium text-slate-800 dark:text-slate-200">
+              {$at("Video Quality (Bitrate)")}
+            </div>
+            <Select<RecordVideoBitrate>
+              value={videoBitrate}
+              onChange={value => setVideoBitrate(value)}
+              className="!w-full"
+              options={[
+                { value: 500_000, label: $at("Ultra Compact (500 kbps)") },
+                { value: 1_000_000, label: $at("Compact (1 Mbps)") },
+                { value: 2_000_000, label: $at("Balanced (2 Mbps)") },
+                { value: 4_000_000, label: $at("High (4 Mbps)") },
+              ]}
+            />
+          </div>
           <div className="space-y-1">
             <Checkbox
               checked={audioAvailability.available && includeAudioPreference}

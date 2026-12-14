@@ -25,14 +25,48 @@ export interface MediaCaptureMessages {
   recordingSaved: string;
 }
 
+export type RecordVideoBitrate = 500_000 | 1_000_000 | 2_000_000 | 4_000_000;
+
+export const DEFAULT_RECORD_VIDEO_BITRATE: RecordVideoBitrate = 2_000_000;
+
+const RECORD_VIDEO_BITRATE_STORAGE_KEY = "recordVideoBitrate";
+const VALID_RECORD_VIDEO_BITRATES: readonly RecordVideoBitrate[] = [
+  500_000,
+  1_000_000,
+  2_000_000,
+  4_000_000,
+];
+
+function readStoredVideoBitrate(): RecordVideoBitrate {
+  try {
+    const parsed = Number(window.localStorage.getItem(RECORD_VIDEO_BITRATE_STORAGE_KEY));
+    if (VALID_RECORD_VIDEO_BITRATES.includes(parsed as RecordVideoBitrate)) {
+      return parsed as RecordVideoBitrate;
+    }
+  } catch {
+    // Ignore storage errors in private mode.
+  }
+  return DEFAULT_RECORD_VIDEO_BITRATE;
+}
+
+function writeStoredVideoBitrate(bitrate: RecordVideoBitrate) {
+  try {
+    window.localStorage.setItem(RECORD_VIDEO_BITRATE_STORAGE_KEY, String(bitrate));
+  } catch {
+    // Ignore storage errors in private mode.
+  }
+}
+
 interface MediaCaptureState {
   isRecording: boolean;
   elapsedSeconds: number;
   recordingWithAudio: boolean;
   isRecordModalOpen: boolean;
   includeAudioPreference: boolean;
+  videoBitrate: RecordVideoBitrate;
   setRecordModalOpen: (open: boolean) => void;
   setIncludeAudioPreference: (enabled: boolean) => void;
+  setVideoBitrate: (bitrate: RecordVideoBitrate) => void;
 }
 
 export const useMediaCaptureStore = create<MediaCaptureState>()(set => ({
@@ -41,8 +75,13 @@ export const useMediaCaptureStore = create<MediaCaptureState>()(set => ({
   recordingWithAudio: false,
   isRecordModalOpen: false,
   includeAudioPreference: true,
+  videoBitrate: readStoredVideoBitrate(),
   setRecordModalOpen: open => set({ isRecordModalOpen: open }),
   setIncludeAudioPreference: enabled => set({ includeAudioPreference: enabled }),
+  setVideoBitrate: bitrate => {
+    writeStoredVideoBitrate(bitrate);
+    set({ videoBitrate: bitrate });
+  },
 }));
 
 // Module-level recorder state so recording survives responsive/mobile bar
@@ -206,6 +245,7 @@ export async function captureVideoScreenshot(): Promise<
 
 export function startVideoRecording(options: {
   includeAudio: boolean;
+  videoBitsPerSecond?: RecordVideoBitrate;
   onSaved?: () => void;
 }): { ok: true } | { ok: false; error: CaptureErrorCode } {
   if (activeRecorder && activeRecorder.state !== "inactive") {
@@ -283,7 +323,7 @@ export function startVideoRecording(options: {
 
   try {
     const recorderOptions: MediaRecorderOptions = {
-      videoBitsPerSecond: 4_000_000,
+      videoBitsPerSecond: options.videoBitsPerSecond ?? DEFAULT_RECORD_VIDEO_BITRATE,
     };
     if (mimeType) {
       recorderOptions.mimeType = mimeType;

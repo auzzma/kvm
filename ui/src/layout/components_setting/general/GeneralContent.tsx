@@ -247,7 +247,7 @@ export default function SettingsGeneral() {
         <SettingsItem
           title={preferencesStorageLabel}
           description={$at(
-            "Choose whether interface and control preferences are saved locally in this browser or synced to the KVM system. Force HTTP connection always stays per-browser.",
+            "Save UI and control preferences in this browser or on the KVM device (excludes Force HTTP).",
           )}
           className={`${isMobile ? "w-full flex-col" : ""}`}
         >
@@ -271,7 +271,7 @@ export default function SettingsGeneral() {
         <SettingsItem
           title={$at("Reset UI Preferences")}
           description={$at(
-            "Reset browser and KVM-saved interface preferences (including temporary zoom and stats panel state) to defaults. Network, password, USB, and macro settings are not affected.",
+            "Reset browser and KVM UI preferences to defaults without affecting system settings.",
           )}
           className={`${isMobile ? "w-full flex-col" : ""}`}
         >
